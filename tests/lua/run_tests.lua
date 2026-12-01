@@ -468,6 +468,27 @@ do
             return math.deg(math.atan(y, x)), math.deg(math.atan(z, x)), x
         end
         local H = 100 + 5296 * math.tan(math.rad(3))
+        do   -- projection scale: ladder vs simulator FOV
+            local D, cfg2 = T.D, T.cfg
+            local f0, m0 = D.fov, cfg2.rwy_scale
+            cfg2.rwy_scale = "ladder"
+            local F1, x1, y1, m1 = T.RWT.rwy_projection(500, 400, 1000, 1920, 1080)
+            check(m1 == "ladder" and x1 == 500 and y1 == 400, "ladder mode centres on the HUD")
+            cfg2.rwy_scale = "fov_h"; D.fov = 90
+            local F2, x2, y2, m2 = T.RWT.rwy_projection(500, 400, 1000, 1920, 1080)
+            check(m2 == "fov_h" and close(F2, 960, 1e-6) and x2 == 960 and y2 == 540,
+                  "90 deg horizontal FOV on 1920 px gives F = 960 px, centred on the screen", F2)
+            cfg2.rwy_scale = "fov_v"; D.fov = 60
+            local F3 = T.RWT.rwy_projection(500, 400, 1000, 1920, 1080)
+            check(close(F3, 540 / math.tan(math.rad(30)), 1e-6), "vertical FOV uses half the screen height", F3)
+            D.fov = nil
+            local _, _, _, m4 = T.RWT.rwy_projection(500, 400, 1000, 1920, 1080)
+            check(m4 == "ladder", "missing FOV falls back to the ladder scale")
+            D.fov = 400
+            local _, _, _, m5 = T.RWT.rwy_projection(500, 400, 1000, 1920, 1080)
+            check(m5 == "ladder", "implausible FOV falls back to the ladder scale")
+            D.fov, cfg2.rwy_scale = f0, m0
+        end
         do   -- phase declutter
             local D, f = T.D, T.RWT.rwy_declutter
             local a0, g0 = D.agl, D.gs_kt
@@ -600,6 +621,13 @@ do
         T.cfg.rwy_range_nm = 1
         local far = sim.frame(403)
         check(count(far, "line") == count(without, "line"), "runway hidden beyond the configured range")
+        -- FOV projection mode draws without errors and reports its mode
+        T.cfg.rwy_range_nm = 15
+        T.cfg.rwy_scale = "fov_h"; sim.datarefs["sim/graphics/view/field_of_view_deg"] = 70
+        local fovf = sim.frame(404)
+        check(not has_log(sim, "error") and count(fovf, "line") > 0, "fov_h projection draws without errors")
+        check(T.RWY.proj == "fov_h", "projection mode reported", T.RWY.proj)
+        T.cfg.rwy_scale = "ladder"
     end
 
     -- clipping -----------------------------------------------------------------

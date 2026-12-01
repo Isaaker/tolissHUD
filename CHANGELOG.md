@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Runway: optional projection from the simulator view FOV (`Runway projection: ladder / fov_h / fov_v`, experimental; falls back to the ladder scale when the FOV is unusable).
+
 - Runway: debug rows now compare the geometric LOC/G/S deviation with the simulator's HSI dots; runway hidden while taxiing and above ~15 000 ft AGL.
 
 - **Conformal runway (experimental).** With an ILS tuned on NAV1 / NAV2 (receiver follows the HSI source selector, or can be forced), the HUD now draws the runway rectangle, landing threshold, centreline, the LOC axis with 1 NM ticks, the ILS touchdown point and a glidepath-direction reference, in perspective at the pitch ladder's angular scale. The ILS (position, elevation, true course, glideslope angle) comes from X-Plane's navigation database; runway ends, width and displaced threshold come from the airport's `apt.dat` (Custom Scenery in `scenery_packs.ini` order, then the default file), read in 1 MB pieces per frame; ownship position, true attitude and the pilot eye point (`acf_peX/Y/Z`) are sim datarefs. Projection uses WGS-84 ECEF → local tangent frame with near-plane and window clipping. Missing data hides the symbol and the status row says why. New settings: runway on/off, fill, receiver, range, eye-point projection.

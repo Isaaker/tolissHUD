@@ -144,6 +144,7 @@ local DEFAULTS = {
     rwy_nav_source = "auto",  -- auto (HSI source, NAV1 default) | nav1 | nav2
     rwy_range_nm   = 15,      -- draw the runway only inside this distance
     rwy_use_eye    = true,    -- project from the pilot eye point (sim acf_pe*) instead of the CG
+    rwy_scale      = "ladder",-- ladder (match the pitch ladder) | fov_h | fov_v (sim view FOV, EXPERIMENTAL)
 }
 
 local PREF_BOUNDS = {
@@ -174,6 +175,7 @@ local PREF_OPTIONS = {
     hdg_sel_source = { auto = true, xplane = true, toliss = true },
     ils_source = { auto = true, xplane = true, toliss = true },
     rwy_nav_source = { auto = true, nav1 = true, nav2 = true },
+    rwy_scale = { ladder = true, fov_h = true, fov_v = true },
 }
 
 local cfg = {}
@@ -235,6 +237,7 @@ local FPV_ORDER   = { "auto", "xplane" }
 local HDG_SOURCE_ORDER = { "auto", "xplane", "toliss" }
 local ILS_SOURCE_ORDER = { "auto", "xplane", "toliss" }
 local RWY_NAV_ORDER = { "auto", "nav1", "nav2" }
+local RWY_SCALE_ORDER = { "ladder", "fov_h", "fov_v" }
 
 local KT_PER_MS = 1.0 / 0.514444
 local FT_PER_M  = 1.0 / 0.3048
@@ -407,6 +410,7 @@ local INPUTS = {
     { "nav1_freq", {},                                          { "sim/cockpit2/radios/actuators/nav1_frequency_hz" } }, -- 10 kHz units
     { "nav2_freq", {},                                          { "sim/cockpit2/radios/actuators/nav2_frequency_hz" } },
     { "hsi_src",   {},                                          { "sim/cockpit2/radios/actuators/HSI_source_select_pilot" } }, -- 0 NAV1, 1 NAV2, 2 GPS
+    { "fov",       {},                                          { "sim/graphics/view/field_of_view_deg" } }, -- deg; axis (h/v) UNVERIFIED
     { "eye_x",     {},                                          { "sim/aircraft/view/acf_peX" } },           -- m right of acf origin
     { "eye_y",     {},                                          { "sim/aircraft/view/acf_peY" } },           -- m up
     { "eye_z",     {},                                          { "sim/aircraft/view/acf_peZ" } },           -- m aft (forward = -z)
@@ -2574,6 +2578,21 @@ local function rwy_declutter()
     return false
 end
 
+-- Projection scale and principal point of the runway layer.
+--  ladder: same angular scale as the pitch ladder / FPV, centred on the HUD.
+--  fov_h / fov_v: pinhole scale from the simulator's own view FOV, centred on the
+--  screen (so the symbols sit on the real runway wherever the HUD box is placed).
+-- Falls back to "ladder" when the FOV or screen size is unusable.
+local function rwy_projection(cx, cy, S, w, h)
+    local mode = cfg.rwy_scale
+    local fov = D.fov
+    if (mode == "fov_h" or mode == "fov_v") and fov and fov >= 10 and fov <= 150 and w and h and w > 0 and h > 0 then
+        local half = (mode == "fov_h" and w or h) * 0.5
+        return half / math.tan(fov * 0.5 * DEG), w * 0.5, h * 0.5, mode
+    end
+    return (0.4 * S / math.max(cfg.ladder_deg, 1)) / DEG, cx, cy, "ladder"
+end
+
 -- Screen position of a world point, or nil when behind the eye / outside the window.
 local function rw_point(ctx, P)
     local x, y, z = ctx.cam(P)
@@ -2598,8 +2617,9 @@ function draw_runway(cx, cy, S, k, th)
     if dist > cfg.rwy_range_nm * NM then return end
 
     local cam, fb, rb, ub = make_camera(lat, lon, elev, psi, theta, phi, rwy_eye())
-    local ppd = 0.4 * S / math.max(cfg.ladder_deg, 1)         -- same angular scale as the ladder and FPV
-    local ctx = { cam = cam, cx = cx, cy = cy, F = ppd / DEG,
+    local F, pcx, pcy, pmode = rwy_projection(cx, cy, S, SCREEN_WIDTH, SCREEN_HIGHT)
+    RWY.proj = pmode
+    local ctx = { cam = cam, cx = pcx, cy = pcy, F = F,
                   win = { cx - 0.47 * S, cy - 0.40 * S, cx + 0.47 * S, cy + 0.46 * S } }
     local lw = math.max(1, th * 0.8)
 
@@ -2704,7 +2724,7 @@ RWT = {
     apt_step = apt_step, apt_sources = apt_sources, pick_runway = pick_runway,
     build_geo = build_geo, make_camera = make_camera, body_basis = body_basis,
     clip_line = clip_line, clip_poly_rect = clip_poly_rect, clip_poly_near = clip_poly_near,
-    rwy_declutter = rwy_declutter, clip_seg_near = clip_seg_near, resolve_ils = resolve_ils, geo_deviation = geo_deviation,
+    rwy_declutter = rwy_declutter, rwy_projection = rwy_projection, clip_seg_near = clip_seg_near, resolve_ils = resolve_ils, geo_deviation = geo_deviation,
     set_apt_chunk = function(n) APT_CHUNK = n end,
 }
 end)() -- runway module
@@ -2765,6 +2785,7 @@ local function draw_debug(cx, cy, S, k)
             if s and s:find("%S") then rows[#rows + 1] = string.format("FMA%d%s [%d] %s", i, c, #s, s) end
         end
     end
+    rows[#rows + 1] = string.format("RWY proj=%s fov=%s", tostring(RWY.proj or "-"), D.fov and string.format("%.1f", D.fov) or "n/a")
     rows[#rows + 1] = string.format("RWY rx=NAV%d f=%s  %s", RWY.rx or 0,
         tostring(RWY.key), tostring(RWY.status))
     if RWY.ils then
@@ -3297,6 +3318,11 @@ local function settings_body()
     end
     caption("auto = HSI source selector (NAV1 unless NAV2 selected); the ILS is looked up")
     caption("in X-Plane's nav database from that receiver's tuned frequency")
+    if imgui.Button("Runway projection: " .. cfg.rwy_scale) then
+        cfg.rwy_scale = cycle(RWY_SCALE_ORDER, cfg.rwy_scale); settings_dirty = true
+    end
+    caption("ladder = same scale as the pitch ladder; fov_h / fov_v = from the sim view FOV")
+    caption("(experimental: needs the 3D view centred on the HUD; try fov_h first)")
     changed, v = imgui.Checkbox("Runway fill", cfg.rwy_fill)
     if changed then cfg.rwy_fill = v; settings_dirty = true end
     imgui.SameLine(250)

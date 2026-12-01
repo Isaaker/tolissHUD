@@ -41,7 +41,7 @@ M.SCENARIO_APPROACH = {
     ["AirbusFBW/GearLever"] = 1, ["AirbusFBW/FlapRequestPos"] = 2,
     ["sim/flightmodel/position/local_vx"] = -70, ["sim/flightmodel/position/local_vz"] = 4,
     ["sim/flightmodel/position/local_vy"] = -3.6, ["sim/flightmodel/position/psi"] = 273,
-    ["sim/graphics/view/view_is_external"] = 0,
+    ["sim/graphics/view/view_is_external"] = 0, ["sim/graphics/view/field_of_view_deg"] = 70,
 }
 
 M.SCENARIO_FMA = {

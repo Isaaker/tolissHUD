@@ -181,3 +181,5 @@ The collector is read-only: it does not write ToLiss or X-Plane DataRefs. For ev
 - Local timestamps use the simulator computer's local clock. The simulator running-time field is the timebase to use when aligning samples within a session.
 
 **Suggested first capture sequence:** take a snapshot on the powered ground, start recording, then separately record IRS-aligned normal operation, HDG mode, TRK mode, ILS tuned with centred LOC/G/S, and a short segment with a small LOC/G/S displacement. Stop recording before changing to the next condition and note the condition externally. Do not deliberately create unsafe aircraft states for testing.
+
+| `fov` | `sim/graphics/view/field_of_view_deg` | deg | Used only by the `fov_h` / `fov_v` runway projection. UNKNOWN — TEST REQUIRED: horizontal or vertical FOV, behaviour with zoom / VR / multiple monitors. |
