@@ -382,6 +382,81 @@ do
         return sim.env.xa32_test
     end
 
+    -- the receiver frequency may arrive in another unit; the ILS must still resolve
+    for _, raw in ipairs({ 110300, 11030000, 110300000 }) do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = raw })
+        local T = settle_rwy(sim)
+        check(T.D.nav1_freq == 11030 and T.RWY.geo and T.RWY.geo.complete,
+              "ILS resolves when the sim reports the frequency as " .. raw, T.RWY.status)
+    end
+    -- wrong / unusable frequency on the first dataref: the second candidate in the ILS band wins
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695,
+                                   ["sim/cockpit/radios/nav1_freq_hz"] = 11030 })
+        local T = settle_rwy(sim)
+        check(T.D.nav1_freq == 11030 and T.RWY.geo and T.RWY.geo.complete, "ILS-band candidate preferred over a VOR frequency", T.RWY.status)
+    end
+    -- ToLiss ILS1 as a string: ident or frequency text
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695 })
+        sim.strings["AirbusFBW/ILS1"] = "IXYZ"
+        local T = settle_rwy(sim)
+        check(T.RWY.geo and T.RWY.mode == "ident", "ToLiss ILS1 string ident resolves the ILS", T.RWY.status)
+        local sim2 = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695 })
+        sim2.strings["AirbusFBW/ILS1"] = "110.30"
+        local T2 = settle_rwy(sim2)
+        check(T2.RWY.geo and T2.RWY.mode == "freq", "ToLiss ILS1 string frequency resolves the ILS", T2.RWY.status)
+    end
+    -- ident fallback needs an exact ident (a VOR called PDT must not pull in a far ILS)
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695 })
+        sim.strings["sim/cockpit2/radios/indicators/nav1_nav_id"] = "XY"
+        local T = settle_rwy(sim)
+        check(not T.RWY.geo, "partial ident does not resolve an ILS", T.RWY.status)
+        local sim2 = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695 })
+        sim2.strings["sim/cockpit2/radios/indicators/nav1_nav_id"] = "XYZ"
+        local T2 = settle_rwy(sim2)
+        check(T2.RWY.geo ~= nil, "ident without the leading I matches the ILS ident", T2.RWY.status)
+    end
+    -- ILS only in standby: hint
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695,
+                                   ["sim/cockpit2/radios/actuators/nav1_standby_frequency_hz"] = 11030,
+                                   ["AirbusFBW/LOConCapt"] = 0, ["AirbusFBW/ILSonCapt"] = 0 })
+        sim.settle(); for i = 1, 40 do sim.frame(10 + i * 0.05) end
+        local T = sim.env.xa32_test
+        check(T.RWY.hint and T.RWY.hint:find("STANDBY"), "ILS in standby only produces a hint", T.RWY.hint)
+    end
+    -- ToLiss ILS1 dataref as a frequency candidate
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695,
+                                   ["AirbusFBW/ILS1"] = 110.30 })
+        local T = settle_rwy(sim)
+        check(T.D.nav1_freq == 11030 and T.RWY.geo and T.RWY.geo.complete, "AirbusFBW/ILS1 used as a frequency candidate", T.RWY.status)
+    end
+    -- no ILS-band frequency at all: the receiver ident resolves it
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695 })
+        sim.strings["sim/cockpit2/radios/indicators/nav1_nav_id"] = "IXYZ"
+        local T = settle_rwy(sim)
+        check(T.RWY.mode == "ident" and T.RWY.geo and T.RWY.geo.complete, "receiver ident fallback resolves the ILS", T.RWY.status .. "/" .. tostring(T.RWY.mode))
+        check(T.RWY.status:find("%(ID%)") ~= nil, "ident fallback is flagged in the status", T.RWY.status)
+    end
+    -- nothing tuned but the aircraft reports an active localizer: nearest ILS, flagged
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695,
+                                   ["AirbusFBW/LOConCapt"] = 1 })
+        local T = settle_rwy(sim)
+        check(T.RWY.mode == "nearest" and T.RWY.status:find("NEAREST") ~= nil, "nearest-ILS fallback when LOC is active", T.RWY.status .. "/" .. tostring(T.RWY.mode))
+    end
+    -- nothing tuned and no LOC: stays off
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11695,
+                                   ["AirbusFBW/LOConCapt"] = 0, ["AirbusFBW/ILSonCapt"] = 0 })
+        sim.settle(); for i = 1, 40 do sim.frame(10 + i * 0.05) end
+        local T = sim.env.xa32_test
+        check(T.RWY.status == "NO ILS FREQ" and not T.RWY.geo, "no ILS, no LOC: runway stays off", T.RWY.status)
+    end
     -- pure helpers --------------------------------------------------------
     do
         local T = new_sim().env.xa32_test.RWT
@@ -429,9 +504,18 @@ do
     do
         local T = new_sim().env.xa32_test
         local list = T.RWT.apt_sources()
-        check(#list == 2 and list[1]:find("PackA/Earth nav data/apt.dat", 1, true)
-              and list[2]:find("default apt dat", 1, true), "apt.dat priority list follows scenery_packs.ini",
+        check(#list == 3 and list[1]:find("PackA/Earth nav data/apt.dat", 1, true)
+              and list[2]:find("Global Scenery/Global Airports/Earth nav data/apt.dat", 1, true)
+              and list[3]:find("default apt dat", 1, true), "apt.dat priority list follows scenery_packs.ini",
               table.concat(list, "|"))
+        -- X-Plane 12 layout: the airport lives only in Global Scenery/Global Airports
+        os.execute('mkdir -p "' .. scratch .. '/Global Scenery/Global Airports/Earth nav data"')
+        write_file(scratch .. "/Global Scenery/Global Airports/Earth nav data/apt.dat",
+            "I\n1100 Test\n\n1 667 1 0 LEMD Madrid Barajas\n100 45.00 1 0 0.25 1 2 1 18L 40.50 -3.57 0 0 2 0 0 0 36R 40.52 -3.57 0 0 2 0 0 0\n99\n")
+        local jobm = T.RWT.apt_new_job("LEMD", list)
+        local g2 = 0
+        while not jobm.done and g2 < 100 do T.RWT.apt_step(jobm); g2 = g2 + 1 end
+        check(jobm.found and #jobm.rows == 1 and jobm.src:find("Global Airports", 1, true), "airport found in Global Airports apt.dat (XP12)")
         local job = T.RWT.apt_new_job("NOPE", list)
         local guard = 0
         while not job.done and guard < 100 do T.RWT.apt_step(job); guard = guard + 1 end
@@ -598,7 +682,39 @@ do
         local calls = sim.frame(300)
         check(count(calls) > 0 and not has_log(sim, "error"), "HUD keeps drawing without runway data",
               table.concat(sim.logs, " | "))
+        -- secondary source: CIFP thresholds when no apt.dat has the airport
+        os.execute('mkdir -p "' .. scratch .. '/Custom Data/CIFP"')
+        write_file(scratch .. "/Custom Data/CIFP/TEST.dat",
+            "RWY:RW09,+0000,      ,00100, ,    , ,   ;N47000000,W122014800,0000;\r\n"
+            .. "RWY:RW27,+0000,      ,00100, ,    , ,   ;N47000000,W121581200,0000;\r\n")
+        local sim2 = approach_sim()
+        local T2 = settle_rwy(sim2)
+        check(T2.RWY.geo and T2.RWY.geo.rwy and (T2.RWY.status or ""):find("(CIFP)", 1, true) ~= nil,
+              "CIFP thresholds give the runway when no apt.dat has it", T2.RWY.status)
+        os.remove(scratch .. "/Custom Data/CIFP/TEST.dat")
         write_default_apt("0.00")
+    end
+    do   -- CIFP parser on the real LEMD records
+        local T = new_sim().env.xa32_test
+        os.execute('mkdir -p "' .. scratch .. '/Custom Data/CIFP"')
+        write_file(scratch .. "/Custom Data/CIFP/LEMD.dat",
+            "RWY:RW14L,-0569,      ,01942, ,    , ,   ;N40294171,W003332833,0000;\n"
+            .. "RWY:RW14R,-0618,      ,01995, ,    , ,   ;N40290550,W003343364,0000;\n"
+            .. "RWY:RW18L,+0203,      ,01922, ,IML ,3,   ;N40314122,W003333368,1640;\n"
+            .. "RWY:RW18R,-0054,      ,01991, ,IMR ,3,   ;N40312240,W003342927,2670;\n"
+            .. "RWY:RW32L,+0618,      ,01933, ,MAA ,3,   ;N40274710,W003331402,3045;\n"
+            .. "RWY:RW32R,+0569,      ,01886, ,MBB ,3,   ;N40282485,W003321030,1640;\n"
+            .. "RWY:RW36L,+0054,      ,01985, ,    , ,   ;N40293332,W003342864,0000;\n"
+            .. "RWY:RW36R,-0203,      ,01942, ,    , ,   ;N40300397,W003333315,0000;\n")
+        local rows = T.RWT.cifp_rows("LEMD")
+        check(rows and #rows == 4, "CIFP LEMD pairs eight thresholds into four runways", rows and #rows)
+        if rows then
+            local e = rows[1].e
+            check(e[1].num == "14L" and e[2].num == "32R" and close(e[1].lat, 40.49492, 1e-4)
+                  and close(e[1].lon, -3.55787, 1e-4), "CIFP coordinates decode (DMS with hundredths)")
+        end
+        check(T.RWT.cifp_rows("NONE") == nil, "missing CIFP file returns nil")
+        os.remove(scratch .. "/Custom Data/CIFP/LEMD.dat")
     end
 
     -- drawing ---------------------------------------------------------------
@@ -673,6 +789,78 @@ do
     sim.settle()
     check(#sim.frame(9) == 0, "HUD stays off when a required drawing function is missing")
     check(has_log(sim, "required FlyWithLua API missing"), "missing drawing API is logged")
+end
+
+
+-- ---------------------------------------------------- data model / states --
+do
+    local sim = new_sim()
+    local T = sim.env.xa32_test
+    sim.settle()
+    -- catalogue completeness: every active input has a unit, range and evidence level
+    local missing = {}
+    for _, e in ipairs(T.INPUTS) do
+        local m = T.INPUT_META[e[1]]
+        if not (m and m[1] and m[4]) then missing[#missing + 1] = e[1] end
+    end
+    check(#missing == 0, "every INPUTS key has unit + evidence level in INPUT_META", table.concat(missing, ","))
+    for k in pairs(T.INPUT_META) do
+        local found = false
+        for _, e in ipairs(T.INPUTS) do if e[1] == k then found = true end end
+        if not found then check(false, "INPUT_META has no INPUTS entry for " .. k) end
+    end
+    check(T.STATE.ias == "VALID", "live value is VALID", T.STATE.ias)
+    check(T.STATE.hdg_rel_trk == "MISSING", "unresolved path is MISSING", T.STATE.hdg_rel_trk)
+    -- a legitimate zero is VALID_ZERO, not invalid
+    sim.datarefs["AirbusFBW/LOCvalCapt"] = 0
+    sim.frame(500)
+    check(T.STATE.loc_val_t == "VALID_ZERO" and T.D.loc_val_t == 0, "0 dots is a valid measurement", T.STATE.loc_val_t)
+    -- sentinel / out of range values are rejected, with a reason
+    sim.datarefs["AirbusFBW/IASCapt"] = 99999
+    sim.frame(501)
+    check(T.D.ias == nil and T.STATE.ias == "OUT_OF_RANGE", "99999 kt sentinel rejected", T.STATE.ias)
+    check(T.REJECT.ias and T.REJECT.ias:find("range"), "reject reason recorded", T.REJECT.ias)
+    sim.datarefs["AirbusFBW/IASCapt"] = 0 / 0
+    sim.frame(502)
+    check(T.D.ias == nil and T.REJECT.ias == "NaN/inf", "NaN rejected", T.REJECT.ias)
+    sim.datarefs["AirbusFBW/IASCapt"] = 142
+    sim.frame(503)
+    check(T.D.ias == 142 and T.STATE.ias == "VALID", "recovers when the value is sane again")
+    -- age telemetry: last-change time only moves when the value changes
+    local t0 = T.LAST_CHANGE.ias
+    sim.time = sim.time + 5
+    sim.frame(504)
+    check(T.LAST_CHANGE.ias == t0, "unchanged value keeps its last-change time")
+    sim.datarefs["AirbusFBW/IASCapt"] = 143
+    sim.time = sim.time + 1
+    sim.frame(505)
+    check(T.LAST_CHANGE.ias ~= t0, "changed value refreshes the last-change time")
+end
+
+-- NAV frequency unit normalisation (10 kHz / kHz / 10 Hz / Hz / MHz all -> 11030)
+do
+    local sim = new_sim(); local T = sim.env.xa32_test
+    for _, raw in ipairs({ 11030, 110300, 11030000, 110300000, 110.3 }) do
+        check(T.norm_nav_freq(raw) == 11030, "frequency " .. raw .. " normalises to 11030", T.norm_nav_freq(raw))
+    end
+    check(T.norm_nav_freq(0) == nil and T.norm_nav_freq(-5) == nil, "zero / negative frequency is not a frequency")
+end
+
+-- aircraft change: caches dropped and runway layer restarted
+do
+    local sim = new_sim()
+    local T = sim.env.xa32_test
+    sim.strings["sim/aircraft/view/acf_ICAO"] = "A20N"
+    sim.strings["sim/aircraft/view/acf_descrip"] = "ToLiss A320neo"
+    sim.settle()
+    check(T.aircraft_watch() == false, "first sighting is not a change")
+    check(T.aircraft_watch() == false, "same aircraft is not a change")
+    sim.strings["sim/aircraft/view/acf_ICAO"] = "B738"
+    sim.set_time(sim.time + 0.1)                       -- the mock refreshes string bindings with the clock
+    check(T.aircraft_watch() == true, "ICAO change detected")
+    check(T.aircraft_watch() == false, "change reported once")
+    sim.frame(520)
+    check(T.STATE.ias ~= nil, "datarefs re-resolve after the change")
 end
 
 os.remove(PREFS)

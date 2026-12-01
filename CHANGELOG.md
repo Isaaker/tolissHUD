@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix: runway apt.dat lookup now reads `Global Scenery/Global Airports` (X-Plane 12 default airports, at the `*GLOBAL_AIRPORTS*` position of `scenery_packs.ini`), de-duplicates the source list and lists every file tried in the debug rows (`APT ok/missing ...`).
+- Runway: secondary source `Custom Data/CIFP/<ICAO>.dat` (Navigraph AIRAC) when no apt.dat has the airport. Landing thresholds are paired into runways, width assumed 45 m; status shows `(CIFP)`.
+
+- Runway: when NAV1/NAV2 report no ILS-band frequency (e.g. 116.95), the receiver ident and then — in `auto` only, while the aircraft's own LOC/ILS flags are active — the nearest localizer are used; both are flagged `(ID)` / `(NEAREST)` in the status row. Both candidate frequency datarefs are read and the one inside the ILS band wins.
+
+- Fix: runway layer stuck on `NO ILS FREQ` when the sim reports the NAV frequency in a unit other than 10 kHz; any plausible unit is now normalised (and the raw value shown in the debug rows). Added a fallback dataref.
+- Data layer: per-input unit / range / evidence catalogue (`INPUT_META`), sentinel and NaN rejection, per-input state and age in the debug rows and the diagnostic CSV, aircraft-change detection that re-resolves all datarefs.
+
 - Runway: optional projection from the simulator view FOV (`Runway projection: ladder / fov_h / fov_v`, experimental; falls back to the ladder scale when the FOV is unusable).
 
 - Runway: debug rows now compare the geometric LOC/G/S deviation with the simulator's HSI dots; runway hidden while taxiing and above ~15 000 ft AGL.

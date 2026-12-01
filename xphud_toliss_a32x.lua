@@ -407,16 +407,90 @@ local INPUTS = {
     { "tpsi",      {},                                          { "sim/flightmodel/position/true_psi" } },   -- deg true
     { "ttheta",    {},                                          { "sim/flightmodel/position/true_theta" } }, -- deg, nose up +
     { "tphi",      {},                                          { "sim/flightmodel/position/true_phi" } },   -- deg, right wing down +
-    { "nav1_freq", {},                                          { "sim/cockpit2/radios/actuators/nav1_frequency_hz" } }, -- 10 kHz units
+    { "nav1_freq", {},                                          { "sim/cockpit2/radios/actuators/nav1_frequency_hz" } }, -- raw unit varies; normalised to 10 kHz below
     { "nav2_freq", {},                                          { "sim/cockpit2/radios/actuators/nav2_frequency_hz" } },
     { "hsi_src",   {},                                          { "sim/cockpit2/radios/actuators/HSI_source_select_pilot" } }, -- 0 NAV1, 1 NAV2, 2 GPS
     { "fov",       {},                                          { "sim/graphics/view/field_of_view_deg" } }, -- deg; axis (h/v) UNVERIFIED
+    -- ToLiss ILS datarefs reported by the user; meaning UNVERIFIED (ILS1/ILS2 may be the tuned
+    -- frequency of each side).  Used only as additional frequency candidates, and only when
+    -- the value falls in the ILS band; always shown in the debug rows.
+    { "ils1",      { "AirbusFBW/ILS1" },                        {} },
+    { "ils2",      { "AirbusFBW/ILS2" },                        {} },
+    { "ils3",      { "AirbusFBW/ILS3" },                        {} },
+    { "ils1_loc_raw", { "AirbusFBW/ILS1LocRaw" },               {} },
+    { "ils1_gs_raw",  { "AirbusFBW/ILS1GSRaw" },                {} },
+    { "ils2_loc_raw", { "AirbusFBW/ILS2LocRaw" },               {} },
+    { "ils2_gs_raw",  { "AirbusFBW/ILS2GSRaw" },                {} },
+    { "ils_dev",   { "AirbusFBW/ILSCourseDev" },                {} },
+    { "nav1_freq_b", {},                                        { "sim/cockpit/radios/nav1_freq_hz" } },
+    { "nav2_freq_b", {},                                        { "sim/cockpit/radios/nav2_freq_hz" } },
+    { "nav1_sby",  {},                                          { "sim/cockpit2/radios/actuators/nav1_standby_frequency_hz" } },
+    { "nav2_sby",  {},                                          { "sim/cockpit2/radios/actuators/nav2_standby_frequency_hz" } },
     { "eye_x",     {},                                          { "sim/aircraft/view/acf_peX" } },           -- m right of acf origin
     { "eye_y",     {},                                          { "sim/aircraft/view/acf_peY" } },           -- m up
     { "eye_z",     {},                                          { "sim/aircraft/view/acf_peZ" } },           -- m aft (forward = -z)
 }
 
+
+-- Declarative catalogue: unit, plausible range and evidence level of every input.
+-- Values outside [lo, hi] (sentinels such as 99999, garbage after a plugin
+-- reload) are rejected before any calculation and reported in diagnostics.
+-- conf: A = documented X-Plane dataref, B = documented/community ToLiss dataref,
+-- C = name-based, semantics UNVERIFIED — TEST REQUIRED (never used as flight guidance
+-- without confirmation), D = unknown.  The range is a sanity bound, not a limit.
+local INPUT_META = {
+    ias = { "kt", 0, 600, "B" }, mach = { "Mach", 0, 3, "B" }, show_mach = { "bool", 0, 1, "C" },
+    alt = { "ft", -2500, 70000, "B" }, hdg = { "deg mag", -360, 720, "B" },
+    pitch = { "deg, nose up +", -100, 100, "B" }, roll = { "deg, right wing down +", -200, 200, "B" },
+    vs = { "ft/min", -15000, 15000, "B" }, fpa = { "deg, up +", -90, 90, "C" }, drift = { "deg", -180, 180, "C" },
+    ias_trend = { "kt/10 s (?)", -200, 200, "C" }, ias_acc = { "kt/s", -50, 50, "A" },
+    v_ias = { "flag", 0, 1, "C" }, v_alt = { "flag", 0, 1, "C" }, v_att = { "flag", 0, 1, "C" }, v_hdg = { "flag", 0, 1, "C" },
+    vls = { "kt (?)", 0, 600, "C" }, vmax = { "kt (?)", 0, 700, "C" }, vaprot = { "kt (?)", 0, 600, "C" },
+    valpha = { "kt (?)", 0, 600, "C" }, vgd = { "kt (?)", 0, 600, "C" }, show_to = { "bool", 0, 1, "C" },
+    v1 = { "kt", 0, 400, "B" }, vr = { "kt", 0, 400, "B" },
+    spd_tgt = { "kt or Mach (?)", 0, 600, "C" }, spd_man = { "bool", 0, 1, "C" }, spd_dash = { "bool", 0, 1, "C" },
+    alt_tgt = { "ft (?)", -2500, 70000, "C" },
+    hdg_sel_t = { "deg (ref unknown)", -360, 720, "C" }, hdg_sel_x = { "deg mag", -360, 720, "A" },
+    hdg_man = { "bool", 0, 1, "C" }, hdg_dash = { "bool", 0, 1, "C" }, hdg_trk = { "enum 0 HDG / 1 TRK (?)", 0, 3, "C" },
+    fd1 = { "bool", 0, 1, "B" }, fd_pitch = { "deg rel (?)", -180, 180, "C" }, fd_roll = { "deg rel (?)", -360, 360, "C" },
+    ap1 = { "bool", 0, 1, "B" }, ap2 = { "bool", 0, 1, "B" }, athr = { "enum", 0, 3, "C" },
+    ils_on_t = { "flag", 0, 1, "C" }, ils_crs_t = { "deg (ref unknown)", -360, 720, "C" },
+    loc_on_t = { "flag", 0, 1, "C" }, loc_val_t = { "dots (?)", -100, 100, "C" },
+    gs_on_t = { "flag", 0, 1, "C" }, gs_val_t = { "dots (?)", -100, 100, "C" },
+    loc_on_x = { "flag", 0, 1, "A" }, loc_val_x = { "dots", -10, 10, "A" },
+    gs_on_x = { "flag", 0, 1, "A" }, gs_val_x = { "dots", -10, 10, "A" },
+    hdg_rel_trk = { "bool (?)", 0, 1, "C" }, ralt = { "ft", -50, 3000, "A" }, ralt_amber = { "bool", 0, 1, "C" },
+    dh = { "ft", -1, 1000, "C" }, baro_std = { "bool", 0, 1, "C" }, baro_unit = { "enum (?)", 0, 1, "C" },
+    baro_hg = { "inHg", 25, 33, "A" }, slip = { "deg", -45, 45, "A" }, gs_kt = { "kt", -50, 700, "A" },
+    gear = { "lever 0/1 (stock: 0/1)", 0, 1, "B" }, flap_lvr = { "detent 0-4 (?)", 0, 5, "C" }, flap_rat = { "ratio", 0, 1, "A" },
+    agl = { "m", -50, 20000, "A" }, psi_true = { "deg true", -360, 720, "A" },
+    vx = { "m/s, +east", -500, 500, "A" }, vy = { "m/s, +up", -200, 200, "A" }, vz = { "m/s, +south", -500, 500, "A" },
+    view_ext = { "bool", 0, 1, "A" }, running = { "s", 0, 1e9, "A" },
+    lat = { "deg", -90, 90, "A" }, lon = { "deg", -180, 180, "A" }, elev = { "m MSL", -500, 30000, "A" },
+    tpsi = { "deg true", -360, 720, "A" }, ttheta = { "deg, nose up +", -100, 100, "A" }, tphi = { "deg, right down +", -200, 200, "A" },
+    nav1_freq = { "raw; normalised to 10 kHz (11030 = 110.30 MHz)", 0, 2e9, "A" }, nav2_freq = { "raw; normalised to 10 kHz", 0, 2e9, "A" },
+    hsi_src = { "enum 0 NAV1 / 1 NAV2 / 2 GPS", 0, 2, "A" },
+    fov = { "deg (axis unverified)", 10, 150, "C" },
+    ils1 = { "UNKNOWN (freq?)", -1e9, 2e9, "D" }, ils2 = { "UNKNOWN (freq?)", -1e9, 2e9, "D" }, ils3 = { "UNKNOWN", -1e9, 2e9, "D" },
+    ils1_loc_raw = { "UNKNOWN raw", -1e9, 1e9, "D" }, ils1_gs_raw = { "UNKNOWN raw", -1e9, 1e9, "D" },
+    ils2_loc_raw = { "UNKNOWN raw", -1e9, 1e9, "D" }, ils2_gs_raw = { "UNKNOWN raw", -1e9, 1e9, "D" },
+    ils_dev = { "UNKNOWN", -1e9, 1e9, "D" },
+    nav1_freq_b = { "raw; see nav1_freq", 0, 2e9, "A" }, nav2_freq_b = { "raw; see nav2_freq", 0, 2e9, "A" },
+    nav1_sby = { "raw; see nav1_freq", 0, 2e9, "A" }, nav2_sby = { "raw; see nav2_freq", 0, 2e9, "A" },
+    eye_x = { "m", -30, 30, "A" }, eye_y = { "m", -30, 30, "A" }, eye_z = { "m, +aft", -60, 60, "A" },
+}
+
 local D, SRC, SRC_PATH, SRC_TYPE = {}, {}, {}, {} -- values and selected source metadata
+local STATE, REJECT, LAST_CHANGE, LAST_VALUE = {}, {}, {}, {}  -- per-key validity state / reject reason / age telemetry
+
+-- Any plausible representation of a NAV frequency -> 10 kHz units.
+local function norm_nav_freq(f)
+    if type(f) ~= "number" or f ~= f or f <= 0 then return nil end
+    if f < 1000 then return math.floor(f * 100 + 0.5) end      -- MHz as a float
+    local n = 0
+    while f > 20000 and n < 8 do f = f / 10; n = n + 1 end
+    return math.floor(f + 0.5)
+end
 
 local function read_inputs()
     for i = 1, #INPUTS do
@@ -445,7 +519,30 @@ local function read_inputs()
                 end
             end
         end
-        if val ~= nil and (val ~= val or val == math.huge or val == -math.huge) then val = nil end
+        local key, reason = e[1], nil
+        if val ~= nil and (val ~= val or val == math.huge or val == -math.huge) then val, reason = nil, "NaN/inf" end
+        local m = INPUT_META[key]
+        if val ~= nil and m and ((m[2] and val < m[2]) or (m[3] and val > m[3])) then
+            reason = string.format("range %.4g", val)
+            val = nil
+        end
+        REJECT[key] = reason
+        if val == nil then
+            local seen = false
+            for _, pl in ipairs({ e[2], e[3] }) do
+                for _, pth in ipairs(pl) do
+                    if refs[pth] and scalar_readers[pth] == false then STATE[key] = "TYPE_MISMATCH"; seen = true end
+                end
+            end
+            if not seen then STATE[key] = reason and "OUT_OF_RANGE" or "MISSING" end
+            LAST_VALUE[key] = nil
+        else
+            STATE[key] = (val == 0) and "VALID_ZERO" or "VALID"
+            if LAST_VALUE[key] ~= val then
+                LAST_VALUE[key] = val
+                LAST_CHANGE[key] = D.running or 0
+            end
+        end
         D[e[1]] = val
         SRC[e[1]] = src
         SRC_PATH[e[1]] = selected_path
@@ -505,6 +602,22 @@ local function read_inputs()
     D.ils_crs = D.ils_crs_t
     SRC.ils_on, SRC.ils_crs = SRC.ils_on_t, SRC.ils_crs_t
 
+    -- NAV frequency: the raw unit differs between datarefs / sim versions (10 kHz,
+    -- kHz, 10 Hz, Hz or MHz).  Normalise everything to 10 kHz (110.30 MHz = 11030).
+    for _, k in ipairs({ "nav1_freq", "nav2_freq" }) do
+        D[k .. "_raw"] = D[k]
+        local cands = { D[k], D[k .. "_b"], D[k == "nav1_freq" and "ils1" or "ils2"] }
+        local chosen
+        for ci = 1, 3 do                                       -- not ipairs: candidates may be nil
+            local c = cands[ci]
+            local nf = c and norm_nav_freq(c)
+            if nf and nf >= 10800 and nf <= 11200 then chosen = nf; break end   -- ILS / LOC band
+            if nf and not chosen then chosen = nf end
+        end
+        D[k] = chosen
+    end
+    for _, k in ipairs({ "nav1_sby", "nav2_sby" }) do D[k] = D[k] and norm_nav_freq(D[k]) or nil end
+
     -- horizontal ground speed from the sim's inertial velocity (OpenGL +Z is south)
     local vn, ve = -(D.vz or 0), (D.vx or 0)
     D.gs_ms = math.sqrt(vn * vn + ve * ve)
@@ -532,6 +645,30 @@ local function read_str(path)
     local s = _G[v]
     if type(s) ~= "string" then return nil end
     return (s:gsub("[^\32-\126]", " "))
+end
+
+-- Aircraft change detection.  A cached handle can outlive the aircraft that
+-- published it, so when the ICAO / description string changes every cached
+-- handle and reader is dropped, the runway layer restarts, and the next frame
+-- re-resolves all datarefs from scratch.
+local AC_ID = nil
+local function aircraft_watch()
+    local a = read_str("sim/aircraft/view/acf_ICAO")
+    local b = read_str("sim/aircraft/view/acf_descrip")
+    if a == nil and b == nil then return false end
+    local id = (a or "") .. "|" .. (b or "")
+    if AC_ID == nil then AC_ID = id; return false end
+    if id == AC_ID then return false end
+    logMsg("XPHUD A32X: aircraft changed (" .. AC_ID .. " -> " .. id .. "); re-resolving datarefs")
+    AC_ID = id
+    for k in pairs(refs) do refs[k] = nil end
+    for k in pairs(miss) do miss[k] = nil end
+    for k in pairs(scalar_readers) do scalar_readers[k] = nil end
+    for k in pairs(STATE) do STATE[k] = nil end
+    for k in pairs(LAST_VALUE) do LAST_VALUE[k] = nil end
+    for k in pairs(LAST_CHANGE) do LAST_CHANGE[k] = nil end
+    if RWT and RWT.reset then RWT.reset("SEARCHING ILS") end
+    return true
 end
 
 -- ------------------------------------------------------ diagnostic capture --
@@ -570,7 +707,7 @@ local DIAG_HEADER = table.concat({
     "sample_id", "local_time", "sim_running_time_s", "xphud_version",
     "aircraft_profile", "sample_kind", "hud_key", "provider", "dataref_path",
     "xplm_type_mask", "reader_type", "raw_value", "text_value",
-    "selected_input_path", "input_source"
+    "selected_input_path", "input_source", "input_state", "unit", "reject_reason"
 }, ",")
 
 local function diag_write_line(path, line, mode)
@@ -603,7 +740,8 @@ local function diag_capture(kind)
             csv_cell(EDITION), csv_cell(DIAG_AIRCRAFT_PROFILE), csv_cell(kind),
             csv_cell(key), csv_cell(provider), csv_cell(path), csv_cell(type_mask),
             csv_cell(reader_type), csv_cell(raw), csv_cell(text_value),
-            csv_cell(selected and "1" or "0"), csv_cell(SRC[key])
+            csv_cell(selected and "1" or "0"), csv_cell(SRC[key]),
+            csv_cell(STATE[key]), csv_cell(INPUT_META[key] and INPUT_META[key][1]), csv_cell(REJECT[key])
         }, ",")
     end
 
@@ -2061,18 +2199,25 @@ end
 
 -- Find the ILS tuned on `freq` (X-Plane units: MHz x 100) nearest to lat/lon.
 -- Returns { loc = navinfo, gs = navinfo-with-.angle or nil } or nil, reason.
-local function resolve_ils(freq, lat, lon)
+-- freq (10 kHz units) is the normal key.  When no usable frequency is available the
+-- receiver ident is tried, then (flagged) the nearest localizer.
+local function resolve_ils(freq, lat, lon, ident, nearest)
     if type(XPLMFindNavAid) ~= "function" or type(XPLMGetNavAidInfo) ~= "function" then
         return nil, "NO NAV API"
     end
-    local lr = XPLMFindNavAid(nil, nil, lat, lon, freq, XPLM_NAV_ILS + XPLM_NAV_LOC)
+    local lr = XPLMFindNavAid(nil, (not freq and ident) or nil, lat, lon, freq, XPLM_NAV_ILS + XPLM_NAV_LOC)
     if not nav_found(lr) then return nil, "NO ILS ON FREQ" end
     local loc = nav_info(lr)
     if not loc or (loc.type ~= XPLM_NAV_ILS and loc.type ~= XPLM_NAV_LOC) then
         return nil, "NO ILS ON FREQ"
     end
+    if not freq and ident then   -- exact ident only; nav data prefixes ILS idents with "I" (IPDT), receivers may show either
+        local lid, rid = loc.id:upper(), ident:upper()
+        if lid ~= rid and lid ~= "I" .. rid then return nil, "NO ILS ON ID" end
+    end
+    freq = freq or tonumber(loc.freq)
     local e, n = geo_en(lat, lon, loc.lat, loc.lon)
-    if math.sqrt(e * e + n * n) > 120 * NM then return nil, "ILS OUT OF RANGE" end
+    if math.sqrt(e * e + n * n) > (nearest and 30 or 120) * NM then return nil, "ILS OUT OF RANGE" end
     local gs
     local gr = XPLMFindNavAid(nil, nil, loc.lat, loc.lon, freq, XPLM_NAV_GS)
     if nav_found(gr) then
@@ -2122,7 +2267,10 @@ local function apt_sources()
         for line in f:lines() do
             line = line:gsub("\r", "")
             local p = line:match("^SCENERY_PACK%s+(.-)%s*$")
-            if p and p:sub(1, 1) ~= "*" then
+            if p and p:upper() == "*GLOBAL_AIRPORTS*" then
+                -- X-Plane's own airports (XP12 / XP11): they sit here in the priority order
+                list[#list + 1] = base .. "Global Scenery/Global Airports/Earth nav data/apt.dat"
+            elseif p and p:sub(1, 1) ~= "*" then
                 if p:sub(-1) ~= "/" and p:sub(-1) ~= "\\" then p = p .. "/" end
                 local abs = p:match("^/") or p:match("^%a:") or p:match("^\\\\")
                 list[#list + 1] = (abs and p or (base .. p)) .. "Earth nav data/apt.dat"
@@ -2130,13 +2278,18 @@ local function apt_sources()
         end
         f:close()
     end
+    list[#list + 1] = base .. "Global Scenery/Global Airports/Earth nav data/apt.dat"          -- no marker in the ini
     list[#list + 1] = base .. "Resources/default scenery/default apt dat/Earth nav data/apt.dat"
-    return list
+    local seen, out = {}, {}
+    for _, pth in ipairs(list) do
+        if not seen[pth] then seen[pth] = true; out[#out + 1] = pth end
+    end
+    return out
 end
 
 local function apt_new_job(icao, sources)
     return { icao = (icao or ""):gsub("[^%w]", ""), sources = sources or apt_sources(), si = 0,
-             fh = nil, tail = "", state = "seek", rows = {}, found = false, done = false }
+             fh = nil, tail = "", state = "seek", rows = {}, found = false, done = false, log = {} }
 end
 
 -- Feed one piece of a file to the job.  Returns true once the airport block
@@ -2189,6 +2342,7 @@ local function apt_step(job)
         job.si = job.si + 1
         if job.si > #job.sources then job.done = true; return end
         job.fh = io.open(job.sources[job.si], "rb")
+        job.log[#job.log + 1] = (job.fh and "ok " or "missing ") .. job.sources[job.si]
         job.tail, job.state, job.skip_line = "\n", "seek", false
         job.src = job.fh and job.sources[job.si] or nil
         return
@@ -2208,6 +2362,54 @@ end
 -- Choose the runway end this localizer serves.  The localizer must lie on the
 -- runway axis beyond the far end and its course must follow the runway; the
 -- designator in the ILS name is only a tie-breaker, never trusted alone.
+-- Secondary source: the Navigraph / X-Plane CIFP file (Custom Data/CIFP/<ICAO>.dat).
+-- Its RWY: records give the landing thresholds (already displaced) but no width,
+-- so the two thresholds of each runway are paired and the width is assumed.
+-- Only used when no apt.dat has the airport; the HUD marks it "(CIFP)".
+local CIFP_WIDTH = 45.0
+
+local function cifp_coord(h, dd, mm, ss)
+    local v = tonumber(dd) + tonumber(mm) / 60 + (tonumber(ss) / 100) / 3600
+    return (h == "S" or h == "W") and -v or v
+end
+
+local function cifp_opposite(num)
+    local n, suf = tostring(num):match("^(%d+)([LRCT]?)$")
+    if not n then return nil end
+    local o = (tonumber(n) + 18) % 36
+    if o == 0 then o = 36 end
+    local os_ = suf == "L" and "R" or (suf == "R" and "L" or suf)
+    return string.format("%02d%s", o, os_)
+end
+
+local function cifp_rows(icao, base)
+    icao = (icao or ""):gsub("[^%w]", "")
+    if icao == "" then return nil, "no icao" end
+    base = base or SYSTEM_DIRECTORY or ""
+    local path = base .. "Custom Data/CIFP/" .. icao .. ".dat"
+    local f = io.open(path, "rb")
+    if not f then return nil, "missing " .. path, path end
+    local thr = {}
+    for line in f:lines() do
+        line = line:gsub("\r", "")
+        local id = line:match("^RWY:RW(%w+)%s*,")
+        local ns, la1, la2, la3, ew, lo1, lo2, lo3 = line:match(";([NS])(%d%d)(%d%d)(%d%d%d%d),([EW])(%d%d%d)(%d%d)(%d%d%d%d)")
+        if id and ns then
+            local num = norm_rwy(id)
+            thr[num] = { num = num, lat = cifp_coord(ns, la1, la2, la3), lon = cifp_coord(ew, lo1, lo2, lo3), disp = 0 }
+        end
+    end
+    f:close()
+    local rows = {}
+    for num, a in pairs(thr) do
+        local b = thr[cifp_opposite(num)]
+        if b and num < b.num then rows[#rows + 1] = { width = CIFP_WIDTH, e = { a, b } } end
+    end
+    table.sort(rows, function(x, y) return x.e[1].num < y.e[1].num end)
+    if #rows == 0 then return nil, "no usable RWY records " .. path, path end
+    return rows, "ok " .. path, path
+end
+
 local function pick_runway(rows, loc, want)
     local best, bscore
     for _, r in ipairs(rows or {}) do
@@ -2455,24 +2657,57 @@ function rwy_update()
     RWY.rx = rx
     local freq = (rx == 2) and D.nav2_freq or D.nav1_freq
     local lat, lon = D.lat, D.lon
-    if not (lat and lon) or not freq or freq < 10800 or freq > 11200 then
+    local ident, mode = nil, "freq"
+    if freq and (freq < 10800 or freq > 11200) then freq = nil end
+    -- ToLiss keeps its own ILS selection (RAD NAV page); AirbusFBW/ILS1 / ILS2 are probably
+    -- strings (ident or frequency) rather than numbers — UNVERIFIED.  Interpreted defensively.
+    local tl_txt = read_str("AirbusFBW/ILS" .. rx)
+    RWY.tl_txt = tl_txt
+    if not freq and tl_txt then
+        local t = tl_txt:match("^%s*(.-)%s*$")
+        local num = tonumber(t:match("^(%d+%.?%d*)$"))
+        local nf = num and norm_nav_freq(num)
+        if nf and nf >= 10800 and nf <= 11200 then
+            freq = nf
+        elseif #t >= 2 and #t <= 5 and t:match("^%a") then
+            ident, mode = t, "ident"
+        end
+    end
+    if not freq and not ident and lat and lon then
+        -- No ILS-band frequency: use the receiver ident, then (clearly flagged) the
+        -- nearest localizer while the aircraft itself reports an active LOC / ILS.
+        local id = read_str("sim/cockpit2/radios/indicators/nav" .. rx .. "_nav_id")
+        id = id and id:match("^%s*(%S+)%s*$")
+        if id and #id >= 2 and #id <= 5 then ident, mode = id, "ident"
+        elseif cfg.rwy_nav_source == "auto" and ((D.loc_on_t or 0) > 0.5 or (D.ils_on_t or 0) > 0.5) then
+            -- only in auto mode, and only on the aircraft's own ILS/LOC flags (ToLiss);
+            -- a forced receiver stays strict
+            mode = "nearest"
+        end
+    end
+    RWY.mode = mode
+    local sby = (rx == 2) and D.nav2_sby or D.nav1_sby
+    RWY.hint = (not freq and sby and sby >= 10800 and sby <= 11200)
+        and string.format("ILS %.2f only in STANDBY of NAV%d - swap it active", sby / 100, rx) or nil
+    if not (lat and lon) or (not freq and mode == "freq") then
         RWY.key = nil
         rwy_reset("NO ILS FREQ")
         return
     end
     local now = D.running or 0
-    if RWY.key ~= freq then
-        RWY.key = freq
+    local key = freq or ident or "nearest"
+    if RWY.key ~= key then
+        RWY.key = key
         rwy_reset("SEARCHING ILS")
         RWY.last_try = -1e9
     end
     if not RWY.ils then
         if now - RWY.last_try < 5 then return end
         RWY.last_try = now
-        local ils, why = resolve_ils(freq, lat, lon)
+        local ils, why = resolve_ils(freq, lat, lon, ident, mode == "nearest")
         if not ils then RWY.status = why; return end
         RWY.ils = ils
-        RWY.status = "ILS " .. ils.loc.id
+        RWY.status = "ILS " .. ils.loc.id .. (mode == "freq" and "" or (mode == "ident" and " (ID)" or " (NEAREST)"))
     end
     local loc = RWY.ils.loc
     local e, n = geo_en(lat, lon, loc.lat, loc.lon)
@@ -2503,7 +2738,13 @@ function rwy_update()
         RWY.status = "LOADING APT.DAT"
         apt_step(RWY.job)
         if not RWY.job.done then return end
-        entry = { rows = RWY.job.found and RWY.job.rows or false, src = RWY.job.src }
+        entry = { rows = RWY.job.found and RWY.job.rows or false, src = RWY.job.src,
+                  log = RWY.job.log }
+        if not entry.rows then                                 -- secondary source: CIFP thresholds
+            local crows, msg, cpath = cifp_rows(RWY.job.icao)
+            entry.log[#entry.log + 1] = "CIFP " .. tostring(msg)
+            if crows then entry.rows, entry.src, entry.cifp = crows, cpath, true end
+        end
         RWY.apt[RWY.icao] = entry
         RWY.job = nil
     end
@@ -2512,7 +2753,7 @@ function rwy_update()
         local alt = nearest_airport_id(loc)
         if alt and alt ~= RWY.icao then RWY.icao = alt; return end
     end
-    RWY.apt_src = entry.src
+    RWY.apt_src, RWY.apt_log = entry.src, entry.log
     if not entry.rows then
         RWY.geo.complete = true
         RWY.status = "NO AIRPORT DATA " .. tostring(RWY.icao)
@@ -2521,7 +2762,8 @@ function rwy_update()
     local pick = pick_runway(entry.rows, loc, RWY.want)
     if pick then
         RWY.geo = build_geo(RWY.ils, pick)
-        RWY.status = "RWY " .. tostring(pick.num)
+        RWY.status = "RWY " .. tostring(pick.num) .. (RWY.mode == "ident" and " (ID)" or (RWY.mode == "nearest" and " (NEAREST)" or ""))
+                     .. (entry.cifp and " (CIFP)" or "")
     else
         RWY.status = "NO MATCHING RWY " .. tostring(RWY.icao)
     end
@@ -2721,11 +2963,11 @@ RWT = {
     geo_en = geo_en, en_geo = en_geo, geo_ecef = geo_ecef,
     decode_gs = decode_gs, parse_ils_name = parse_ils_name, norm_rwy = norm_rwy,
     apt_parse_runway = apt_parse_runway, apt_new_job = apt_new_job, apt_feed = apt_feed,
-    apt_step = apt_step, apt_sources = apt_sources, pick_runway = pick_runway,
+    apt_step = apt_step, apt_sources = apt_sources, cifp_rows = cifp_rows, pick_runway = pick_runway,
     build_geo = build_geo, make_camera = make_camera, body_basis = body_basis,
     clip_line = clip_line, clip_poly_rect = clip_poly_rect, clip_poly_near = clip_poly_near,
     rwy_declutter = rwy_declutter, rwy_projection = rwy_projection, clip_seg_near = clip_seg_near, resolve_ils = resolve_ils, geo_deviation = geo_deviation,
-    set_apt_chunk = function(n) APT_CHUNK = n end,
+    set_apt_chunk = function(n) APT_CHUNK = n end, reset = rwy_reset,
 }
 end)() -- runway module
 
@@ -2761,8 +3003,11 @@ local function draw_debug(cx, cy, S, k)
     local rows = {}
     for _, key in ipairs(DEBUG_KEYS) do
         local v = D[key]
-        rows[#rows + 1] = string.format("%-9s %s %s", key, SRC[key] or "-",
-                                        v and string.format("%.2f", v) or "n/a")
+        local st = STATE[key] or "?"
+        local age = LAST_CHANGE[key] and ((D.running or 0) - LAST_CHANGE[key]) or nil
+        rows[#rows + 1] = string.format("%-9s %s %s %s%s", key, SRC[key] or "-",
+                                        v and string.format("%.2f", v) or "n/a",
+                                        st:sub(1, 4), age and string.format(" %.0fs", age) or "")
     end
     if D.hdg_sel_t ~= nil and D.hdg_sel_x ~= nil then
         local hdg_delta = wrap180(D.hdg_sel_t - D.hdg_sel_x)
@@ -2785,6 +3030,26 @@ local function draw_debug(cx, cy, S, k)
             if s and s:find("%S") then rows[#rows + 1] = string.format("FMA%d%s [%d] %s", i, c, #s, s) end
         end
     end
+    rows[#rows + 1] = string.format("RWY nav1=%s (a %s b %s sby %s) hsi=%s mode=%s", tostring(D.nav1_freq), tostring(D.nav1_freq_raw),
+        tostring(D.nav1_freq_b), tostring(D.nav1_sby), tostring(D.hsi_src), tostring(RWY.mode))
+    if RWY.hint then rows[#rows + 1] = "RWY hint: " .. RWY.hint end
+    do
+        local parts = {}
+        for _, pth in ipairs({ "AirbusFBW/ILS1", "AirbusFBW/ILS2", "AirbusFBW/ILS3", "AirbusFBW/ILSCrs" }) do
+            local h = ref(pth)
+            local m = (h and type(XPLMGetDataRefTypes) == "function") and select(2, pcall(XPLMGetDataRefTypes, h)) or nil
+            parts[#parts + 1] = pth:match("[^/]+$") .. (h and (":type" .. tostring(m)) or ":none")
+        end
+        rows[#rows + 1] = "types " .. table.concat(parts, " ")   -- 1 int, 2 float, 4 double, 8 float[], 16 int[], 32 data(string)
+    end
+    rows[#rows + 1] = string.format("TL str ILS1=%s ILS2=%s ILS3=%s", tostring(read_str("AirbusFBW/ILS1")),
+        tostring(read_str("AirbusFBW/ILS2")), tostring(read_str("AirbusFBW/ILS3")))
+    rows[#rows + 1] = string.format("ILS1=%s ILS2=%s ILS3=%s dev=%s", tostring(D.ils1), tostring(D.ils2), tostring(D.ils3), tostring(D.ils_dev))
+    rows[#rows + 1] = string.format("ILS1 loc/gs raw=%s/%s  ILS2=%s/%s", tostring(D.ils1_loc_raw), tostring(D.ils1_gs_raw),
+        tostring(D.ils2_loc_raw), tostring(D.ils2_gs_raw))
+    rows[#rows + 1] = string.format("RWY nav2=%s (a %s b %s sby %s) id1=%s id2=%s", tostring(D.nav2_freq), tostring(D.nav2_freq_raw),
+        tostring(D.nav2_freq_b), tostring(D.nav2_sby),
+        tostring(read_str("sim/cockpit2/radios/indicators/nav1_nav_id")), tostring(read_str("sim/cockpit2/radios/indicators/nav2_nav_id")))
     rows[#rows + 1] = string.format("RWY proj=%s fov=%s", tostring(RWY.proj or "-"), D.fov and string.format("%.1f", D.fov) or "n/a")
     rows[#rows + 1] = string.format("RWY rx=NAV%d f=%s  %s", RWY.rx or 0,
         tostring(RWY.key), tostring(RWY.status))
@@ -2812,6 +3077,7 @@ local function draw_debug(cx, cy, S, k)
         if ratio then rows[#rows + 1] = string.format("RWY loc dots/deg %+.2f (sign: + = same side)", ratio) end
     end
     if RWY.apt_src then rows[#rows + 1] = "RWY apt.dat " .. RWY.apt_src:gsub(".*/Custom Scenery/", "CS/") end
+    for _, l in ipairs(RWY.apt_log or {}) do rows[#rows + 1] = "APT " .. l end
     local colh = 34
     local col, perc = 0, 0
     for _, r in ipairs(rows) do
@@ -3018,6 +3284,7 @@ function xa32_draw()
     SH = SCREEN_HIGHT
     local ok, err = pcall(function()
         read_inputs()
+        safe("aircraft watch", aircraft_watch)
         if (D.running or 0) <= 0 then return end              -- flight not started yet
         if not cfg.visible and DISPLAY_ANIM.mode ~= "stowing" then return end
         if cfg.hide_external and (D.view_ext or 0) == 1 then return end
@@ -3442,6 +3709,7 @@ if rawget(_G, "XPHUD_TEST_HOOKS") then
         assembly_geometry = assembly_geometry, eye_scale = eye_scale,
         smoothstep = smoothstep, HW = HW,
         RWY = RWY, RWT = RWT, rwy_update = rwy_update, D = D,
+        aircraft_watch = aircraft_watch, norm_nav_freq = norm_nav_freq, INPUTS = INPUTS, INPUT_META = INPUT_META, STATE = STATE, REJECT = REJECT, LAST_CHANGE = LAST_CHANGE,
         set_calibration = function(v) calibration_on = v and true or false end,
     }
 end
