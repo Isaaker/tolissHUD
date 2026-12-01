@@ -311,6 +311,314 @@ do   -- validation and recovery
     check(has_log(sim3, "newer version"), "newer preference version is noted")
 end
 
+
+-- ------------------------------------------- runway / approach geometry --
+do
+    -- A small fake X-Plane tree: one custom pack without the airport and the
+    -- default apt.dat containing it (plus neighbours that must not leak in).
+    local function mkdir(path) assert(os.execute('mkdir -p "' .. path .. '"')) end
+    mkdir(scratch .. "/Custom Scenery/PackA/Earth nav data")
+    mkdir(scratch .. "/Resources/default scenery/default apt dat/Earth nav data")
+    write_file(scratch .. "/Custom Scenery/scenery_packs.ini",
+        "I\r\n1000 Version\r\nSCENERY_PACK Custom Scenery/PackA/\r\nSCENERY_PACK_DISABLED Custom Scenery/Off/\r\n"
+        .. "SCENERY_PACK *GLOBAL_AIRPORTS*\r\n")
+    write_file(scratch .. "/Custom Scenery/PackA/Earth nav data/apt.dat",
+        "I\n1100 Test\n\n1 10 0 0 OTHR Other field\n100 30.00 1 0 0.25 1 2 1 18 10.0 10.0 0 0 2 0 0 0 36 10.01 10.0 0 0 2 0 0 0\n99\n")
+    local RWY_ROW_09_27 = "100 45.72 1 0 0.25 1 2 1 09 47.00000000 -122.03000000 %s 0.00 2 0 0 0 "
+        .. "27 47.00000000 -121.97000000 0.00 0.00 2 0 0 0\n"
+    local function write_default_apt(disp, eol)
+        local txt = "I\n1100 Version\n\n"
+            .. "1 99 0 0 TESX Decoy field\n"
+            .. "100 30.00 1 0 0.25 1 2 1 05 47.50 -122.0 0 0 2 0 0 0 23 47.51 -121.99 0 0 2 0 0 0\n"
+            .. "1 100 1 0 TEST Test International\n"
+            .. "1302 datum_lat 47.0\n"
+            .. string.format(RWY_ROW_09_27, disp)
+            .. "100 45.72 1 0 0.25 1 2 1 16 46.99 -122.0 0 0 2 0 0 0 34 46.98 -122.0 0 0 2 0 0 0\n"
+            .. "110 2 0.25 0 Apron\n"
+            .. "1 101 0 0 ZZZZ After field\n"
+            .. "100 30.00 1 0 0.25 1 2 1 01 20.0 20.0 0 0 2 0 0 0 19 20.01 20.0 0 0 2 0 0 0\n99\n"
+        if eol then txt = txt:gsub("\n", eol) end
+        write_file(scratch .. "/Resources/default scenery/default apt dat/Earth nav data/apt.dat", txt)
+    end
+    write_default_apt("0.00")
+
+    local NAV = {
+        { type = 8, lat = 47.0, lon = -121.966, h = 100, freq = 11030, hdg = 90, id = "IXYZ",
+          name = "TEST 09 ILS-cat-I" },
+        { type = 32, lat = 47.00108, lon = -122.0261, h = 100, freq = 11030, hdg = 300090.0, id = "IXYZ",
+          name = "TEST 09 GS" },
+        { type = 8, lat = 40.0, lon = -100.0, h = 500, freq = 11030, hdg = 180, id = "IFAR",
+          name = "FARX 18 ILS-cat-I" },
+        { type = 1, lat = 47.0, lon = -122.0, h = 100, freq = 0, hdg = 0, id = "TEST", name = "Test International" },
+    }
+    local function approach_refs()
+        local r = {}
+        for k, v in pairs(mock.SCENARIO_APPROACH) do r[k] = v end
+        return r
+    end
+    local function approach_sim(over)
+        local d = approach_refs()
+        local H = 100 + 5296 * math.tan(math.rad(3))
+        d["sim/flightmodel/position/latitude"] = 47.0
+        d["sim/flightmodel/position/longitude"] = -122.0958
+        d["sim/flightmodel/position/elevation"] = H
+        d["sim/flightmodel/position/true_psi"] = 90
+        d["sim/flightmodel/position/true_theta"] = 0
+        d["sim/flightmodel/position/true_phi"] = 0
+        d["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11030
+        d["sim/cockpit2/radios/actuators/HSI_source_select_pilot"] = 0
+        d["sim/flightmodel/position/local_vx"] = 70; d["sim/flightmodel/position/local_vz"] = 0
+        d["sim/flightmodel/position/psi"] = 90
+        for k, v in pairs(over or {}) do d[k] = v end
+        local sim = new_sim({ datarefs = d, nav = NAV })
+        return sim
+    end
+    local function settle_rwy(sim)
+        sim.settle()
+        for i = 1, 400 do
+            sim.frame(10 + i * 0.05)
+            if sim.env.xa32_test.RWY.geo and sim.env.xa32_test.RWY.geo.complete then break end
+        end
+        return sim.env.xa32_test
+    end
+
+    -- pure helpers --------------------------------------------------------
+    do
+        local T = new_sim().env.xa32_test.RWT
+        local ang, brg = T.decode_gs(300122.53125)
+        check(close(ang, 3.00, 1e-9) and close(brg, 122.53125, 1e-3), "glideslope heading decoded", ang .. "/" .. brg)
+        local a2 = T.decode_gs(275090.0)
+        check(close(a2, 2.75, 1e-9), "glideslope 2.75 deg decoded")
+        local icao, rwy = T.parse_ils_name("KSEA 16L ILS-cat-I")
+        check(icao == "KSEA" and rwy == "16L", "ILS name parsed", tostring(icao) .. tostring(rwy))
+        icao, rwy = T.parse_ils_name("LEMD 9 LOC")
+        check(icao == "LEMD" and rwy == "09", "single-digit runway normalised")
+        check(T.parse_ils_name("garbage") == nil, "unparseable ILS name gives nil")
+        local r = T.apt_parse_runway(RWY_ROW_09_27:format("120.0"))
+        check(r and close(r.width, 45.72) and r.e[1].num == "09" and close(r.e[1].disp, 120)
+              and close(r.e[2].lon, -121.97), "apt.dat runway row parsed")
+        check(T.apt_parse_runway("100 bad") == nil, "short runway row rejected")
+        -- geodesy: 1 deg of longitude at 47N, and destination round trip
+        local e, n = T.geo_en(47, -122, 47, -121)
+        check(close(e, 75990, 150) and close(n, 0, 1e-6), "planar east offset at 47N", e)
+        local la, lo = T.en_geo(47, -122, 5000, -3000)
+        local e2, n2 = T.geo_en(47, -122, la, lo)
+        check(close(e2, 5000, 1e-6) and close(n2, -3000, 1e-6), "planar frame round-trips exactly", e2 .. "," .. n2)
+        local ecef = T.geo_ecef(0, 0, 0)
+        check(close(ecef[1], 6378137, 1e-6) and close(ecef[2], 0, 1e-6), "ECEF of lat 0 / lon 0 is on the equator")
+        local la0, lo0 = T.en_geo(47, -122, 0, 0)
+        check(la0 == 47 and lo0 == -122, "zero offset returns the origin")
+    end
+
+    -- apt.dat scanner: every chunk size, both line endings, no leakage ------
+    for _, eol in ipairs({ false, "\r\n" }) do
+        write_default_apt("0.00", eol)
+        for _, chunk in ipairs({ 5, 17, 64, 333, 1048576 }) do
+            local T = new_sim().env.xa32_test
+            T.RWT.set_apt_chunk(chunk)
+            local job = T.RWT.apt_new_job("TEST", { scratch .. "/Resources/default scenery/default apt dat/Earth nav data/apt.dat" })
+            local guard = 0
+            while not job.done and guard < 100000 do T.RWT.apt_step(job); guard = guard + 1 end
+            local label = string.format("chunk %d %s", chunk, eol and "CRLF" or "LF")
+            check(job.done and job.found, "airport found, " .. label)
+            check(#job.rows == 2, "only TEST runways collected, " .. label, #job.rows)
+            check(job.rows[1] and job.rows[1].e[1].num == "09", "first runway is 09/27, " .. label)
+        end
+    end
+    write_default_apt("0.00")
+    do
+        local T = new_sim().env.xa32_test
+        local list = T.RWT.apt_sources()
+        check(#list == 2 and list[1]:find("PackA/Earth nav data/apt.dat", 1, true)
+              and list[2]:find("default apt dat", 1, true), "apt.dat priority list follows scenery_packs.ini",
+              table.concat(list, "|"))
+        local job = T.RWT.apt_new_job("NOPE", list)
+        local guard = 0
+        while not job.done and guard < 100 do T.RWT.apt_step(job); guard = guard + 1 end
+        check(job.done and not job.found, "unknown airport ends the scan as not found")
+        local job2 = T.RWT.apt_new_job("OTHR", list)
+        guard = 0
+        while not job2.done and guard < 100 do T.RWT.apt_step(job2); guard = guard + 1 end
+        check(job2.found and job2.rows[1].e[1].num == "18", "custom scenery pack wins before the default file")
+    end
+
+    -- full pipeline: nav database -> apt.dat -> geometry --------------------
+    do
+        local sim = approach_sim()
+        local T = settle_rwy(sim)
+        local R = T.RWY
+        check(R.ils and R.ils.loc.id == "IXYZ", "nearest ILS on the tuned frequency chosen (not the far one)",
+              R.ils and R.ils.loc.id)
+        check(R.ils and R.ils.gs and close(R.ils.gs.angle, 3.0, 1e-6), "glideslope paired and decoded")
+        check(R.geo and R.geo.complete and R.geo.rwy, "runway geometry resolved", R.status)
+        local r = R.geo and R.geo.rwy
+        if r then
+            check(r.num == "09", "runway end 09 selected", r.num)
+            check(close(r.len, 4559, 12), "runway length from apt.dat ends", r.len)
+            check(close(r.width, 45.72, 1e-6) and r.disp == 0, "runway width and threshold")
+            check(close(r.slope, 0, 1e-9), "equal elevations give a flat runway")
+        end
+        check(R.rx == 1, "NAV1 receiver used by default")
+
+        -- projection: touchdown point on a 3 deg path, level wings
+        local g = R.geo
+        local function angles(lat, lon, elev, psi, th, ph, eye)
+            local cam = T.RWT.make_camera(lat, lon, elev, psi, th, ph, eye or { 0, 0, 0 })
+            local x, y, z = cam(g.td)
+            return math.deg(math.atan(y, x)), math.deg(math.atan(z, x)), x
+        end
+        local H = 100 + 5296 * math.tan(math.rad(3))
+        local az, el = angles(47.0, -122.0958, H, 90, 0, 0)
+        -- A point due east on the same parallel lies 0.5 * dlon * sin(lat) = 0.0255 deg
+        -- off the initial great-circle bearing (meridian convergence): physical, not an error.
+        check(math.abs(az) < 0.04, "touchdown point on the nose line in azimuth", az)
+        check(math.abs(el - (-3.0238)) < 0.03, "touchdown point 3 deg below the horizon (+curvature)", el)
+        local az5, el5 = angles(47.0, -122.0958, H, 90, 5, 0)
+        check(math.abs(el5 - (el - 5)) < 0.05, "pitching up 5 deg lowers the point by 5 deg", el5)
+        local az2 = angles(47.0, -122.0958, H, 95, 0, 0)
+        check(math.abs(az2 - (-5)) < 0.05, "heading right 5 deg puts the point 5 deg left", az2)
+        -- roll: same angular distance from the boresight, rotated
+        local cam0 = T.RWT.make_camera(47.0, -122.0958, H, 90, 0, 0, { 0, 0, 0 })
+        local cam30 = T.RWT.make_camera(47.0, -122.0958, H, 90, 0, 30, { 0, 0, 0 })
+        local x0, y0, z0 = cam0(g.td)
+        local x3, y3, z3 = cam30(g.td)
+        check(close(math.sqrt(y0 * y0 + z0 * z0), math.sqrt(y3 * y3 + z3 * z3), 1e-6), "roll keeps the off-boresight distance")
+        check(y3 > 0.01 * x3, "right wing down swings a below-horizon point to the right (world turns anticlockwise)", y3)
+        -- eye 2 m higher sees the point lower
+        local _, el_hi = angles(47.0, -122.0958, H, 90, 0, 0, { 0, 0, 2 })
+        check(el_hi < el, "raising the eye lowers the touchdown point")
+        -- a point behind the eye is rejected by the near-plane clip
+        local pa, pb = T.RWT.clip_seg_near({ -10, 0, 0 }, { -5, 1, 1 })
+        check(pa == nil, "segment wholly behind the eye is dropped")
+        pa, pb = T.RWT.clip_seg_near({ -10, 0, 0 }, { 10, 0, 0 })
+        check(pa and close(pa[1], 2.0, 1e-9), "segment crossing the eye plane is cut at the near plane")
+
+        -- runway corners are where the apt.dat ends are
+        local cam = T.RWT.make_camera(47.0, -122.0958, H, 90, 0, 0, { 0, 0, 0 })
+        local xt, yt = cam(r.t_c)
+        local xb2 = cam(r.b_c)
+        check(close(xb2 - xt, r.land_len, 15), "far end is land_len beyond the threshold", xb2 - xt)
+        local _, yl = cam(r.t_l)
+        local _, yr = cam(r.t_r)
+        check(close(yr - yl, 45.72, 0.5), "threshold bar is runway-width wide", yr - yl)
+    end
+
+    -- displaced threshold + slope ------------------------------------------
+    do
+        write_default_apt("300.00")
+        local NAV2 = {}
+        for i, n in ipairs(NAV) do NAV2[i] = {}; for k, v in pairs(n) do NAV2[i][k] = v end end
+        NAV2[1].h = 107                                  -- localizer 7 m higher than the GS: rising runway
+        local d = approach_refs()
+        d["sim/flightmodel/position/latitude"] = 47.0; d["sim/flightmodel/position/longitude"] = -122.0958
+        d["sim/flightmodel/position/elevation"] = 400; d["sim/flightmodel/position/true_psi"] = 90
+        d["sim/flightmodel/position/true_theta"] = 0; d["sim/flightmodel/position/true_phi"] = 0
+        d["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11030
+        local sim = new_sim({ datarefs = d, nav = NAV2 })
+        local T = settle_rwy(sim)
+        local r = T.RWY.geo and T.RWY.geo.rwy
+        check(r and close(r.disp, 300, 1e-9) and close(r.land_len, r.len - 300, 1e-6), "displaced threshold applied", r and r.disp)
+        check(r and r.slope > 0.001 and r.slope < 0.004, "gradient from GS and LOC elevations", r and r.slope)
+        write_default_apt("0.00")
+    end
+
+    -- receiver selection and failure modes -----------------------------------
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 11500,
+                                   ["sim/cockpit2/radios/actuators/nav2_frequency_hz"] = 11030,
+                                   ["sim/cockpit2/radios/actuators/HSI_source_select_pilot"] = 1 })
+        local T = settle_rwy(sim)
+        check(T.RWY.rx == 2 and T.RWY.ils and T.RWY.ils.loc.id == "IXYZ", "HSI source NAV2 selects the NAV2 ILS")
+        T.cfg.rwy_nav_source = "nav1"
+        sim.frame(60)
+        check(T.RWY.rx == 1 and T.RWY.ils == nil and T.RWY.status == "NO ILS FREQ", "forced NAV1 (non-ILS frequency) shows no ILS", T.RWY.status)
+    end
+    do
+        local sim = approach_sim({ ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = 10950 })
+        sim.settle()
+        for i = 1, 5 do sim.frame(20 + i * 6) end
+        check(sim.env.xa32_test.RWY.status == "NO ILS ON FREQ", "tuned frequency without an ILS is reported",
+              sim.env.xa32_test.RWY.status)
+    end
+    do
+        os.remove(scratch .. "/Resources/default scenery/default apt dat/Earth nav data/apt.dat")
+        local sim = approach_sim()
+        local T = settle_rwy(sim)
+        check(T.RWY.geo and T.RWY.geo.td and not T.RWY.geo.rwy, "without apt.dat only the ILS axis and touchdown point remain")
+        check((T.RWY.status or ""):find("NO AIRPORT DATA", 1, true) ~= nil, "missing airport data is flagged", T.RWY.status)
+        local calls = sim.frame(300)
+        check(count(calls) > 0 and not has_log(sim, "error"), "HUD keeps drawing without runway data",
+              table.concat(sim.logs, " | "))
+        write_default_apt("0.00")
+    end
+
+    -- drawing ---------------------------------------------------------------
+    do
+        local sim = approach_sim()
+        local T = settle_rwy(sim)
+        local with = sim.frame(400)
+        T.cfg.show_rwy = false
+        local without = sim.frame(401)
+        check(count(with, "line") > count(without, "line") + 20, "runway adds line primitives",
+              count(with, "line") .. " vs " .. count(without, "line"))
+        check(count(with, "tri") > count(without, "tri"), "runway adds fill triangles")
+        T.cfg.show_rwy = true
+        T.cfg.rwy_fill = false
+        local nofill = sim.frame(402)
+        check(count(nofill, "tri") == count(without, "tri"), "fill can be switched off")
+        check(not has_log(sim, "error"), "no error while drawing the runway", table.concat(sim.logs, " | "))
+        -- a range limit hides everything
+        T.cfg.rwy_fill = true
+        T.cfg.rwy_range_nm = 1
+        local far = sim.frame(403)
+        check(count(far, "line") == count(without, "line"), "runway hidden beyond the configured range")
+    end
+
+    -- clipping -----------------------------------------------------------------
+    do
+        local T = new_sim().env.xa32_test.RWT
+        local win = { 0, 0, 100, 100 }
+        local x1, y1, x2, y2 = T.clip_line(win, -50, 50, 150, 50)
+        check(x1 == 0 and x2 == 100 and y1 == 50, "line clipped to the window edges")
+        check(T.clip_line(win, -50, -50, -10, 200) == nil, "line wholly outside is dropped")
+        local ax, ay, bx, by = T.clip_line(win, 10, 10, 90, 90)
+        check(ax == 10 and bx == 90, "line inside is untouched")
+        local poly = T.clip_poly_rect({ { -50, -50 }, { 150, -50 }, { 150, 150 }, { -50, 150 } }, win)
+        local area = 0
+        for i = 1, #poly do
+            local a, b = poly[i], poly[(i % #poly) + 1]
+            area = area + (a[1] * b[2] - b[1] * a[2])
+        end
+        check(close(math.abs(area) / 2, 10000, 1e-6), "polygon clipped to the window area", area)
+        check(#T.clip_poly_rect({ { 200, 200 }, { 300, 200 }, { 300, 300 } }, win) == 0, "polygon outside is dropped")
+    end
+end
+
+-- Every element group is isolated: an error in one must not blank the others.
+do
+    local sim = new_sim()
+    sim.settle()
+    local base = count(sim.frame(9), "line")
+    local t = sim.env.xa32_test
+    sim.env.draw_circle_boom = true
+    local real = sim.env.graphics.draw_circle
+    sim.env.graphics.draw_circle = function() error("boom") end
+    local calls = sim.frame(9.1)
+    sim.env.graphics.draw_circle = real
+    check(count(calls, "line") > base * 0.5, "an error in one element group does not blank the HUD", count(calls, "line") .. "/" .. base)
+    check(has_log(sim, "error (1)"), "group error is logged")
+end
+
+-- Missing drawing API: the HUD disables itself once, quietly.
+do
+    local sim = mock.new({ prefs_dir = scratch .. "/" })
+    sim.env.graphics.draw_triangle = nil
+    sim.load(SCRIPT)
+    sim.settle()
+    check(#sim.frame(9) == 0, "HUD stays off when a required drawing function is missing")
+    check(has_log(sim, "required FlyWithLua API missing"), "missing drawing API is logged")
+end
+
 os.remove(PREFS)
 os.remove(PREFS .. ".tmp")
 os.execute('rm -rf "' .. scratch .. '"')

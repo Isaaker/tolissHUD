@@ -56,6 +56,9 @@ local INT_PATHS = {
     ["AirbusFBW/LOConCapt"] = true, ["AirbusFBW/GSonCapt"] = true,
     ["AirbusFBW/GearLever"] = true, ["AirbusFBW/BaroStdCapt"] = true,
     ["sim/graphics/view/view_is_external"] = true,
+    ["sim/cockpit2/radios/actuators/nav1_frequency_hz"] = true,
+    ["sim/cockpit2/radios/actuators/nav2_frequency_hz"] = true,
+    ["sim/cockpit2/radios/actuators/HSI_source_select_pilot"] = true,
 }
 
 --- Create a fresh mock sim and a sandboxed environment for the script.
@@ -100,6 +103,29 @@ function M.new(opts)
         env["draw_string_" .. name] = function(x, y, s) rec("text", x, y, s, name) end
     end
     env.XPLMSetGraphicsState = function() end
+
+    -- X-Plane navigation database (XPLMNavigation).  sim.nav is a list of
+    -- { type, lat, lon, h, freq, hdg, id, name }; navrefs are 1-based indices and
+    -- -1 means "not found", as in the SDK.
+    sim.nav = opts.nav or {}
+    env.XPLMFindNavAid = function(name, id, lat, lon, freq, typ)
+        local best, bd
+        for i, n in ipairs(sim.nav) do
+            local ok = (typ == nil or (math.floor(typ / n.type) % 2 == 1))
+            if ok and freq ~= nil and n.freq ~= freq then ok = false end
+            if ok and id ~= nil and not n.id:find(id, 1, true) then ok = false end
+            if ok then
+                local d = (lat and lon) and ((n.lat - lat) ^ 2 + (n.lon - lon) ^ 2) or 0
+                if not bd or d < bd then best, bd = i, d end
+            end
+        end
+        return best or -1
+    end
+    env.XPLMGetNavAidInfo = function(ref)
+        local n = sim.nav[ref]
+        if not n then return nil end
+        return n.type, n.lat, n.lon, n.h, n.freq, n.hdg, n.id, n.name
+    end
 
     -- X-Plane dataref API: handle = table, type mask int/float.
     env.XPLMFindDataRef = function(path)

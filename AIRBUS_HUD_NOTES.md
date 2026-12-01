@@ -35,8 +35,8 @@ The same article describes different display modes for taxi, take-off, climb / c
 | Selected heading bug | Reads the X-Plane magnetic heading dial by default; ToLiss source remains selectable and diagnostics show the difference |
 | Total FPA / energy chevrons | Not implemented |
 | Speed-delta symbol next to FPV | Not implemented as the Airbus-specific cue |
-| Perspective LOC / F-LOC axis | Not implemented |
-| Synthetic runway / aiming point / touchdown point | Not implemented |
+| Perspective LOC / F-LOC axis | LOC axis from the tuned ILS implemented (experimental, sim nav data); F-LOC / FLS not implemented |
+| Synthetic runway / aiming point / touchdown point | Runway rectangle from apt.dat and the ILS touchdown point implemented (experimental); no aiming point |
 | Final Approach FPA / approach reference path | Not implemented |
 | Phase-adaptive display / declutter | Not implemented |
 | Optical collimation / boresight / eye-point geometry | Not possible with the current screen-space 2D overlay |

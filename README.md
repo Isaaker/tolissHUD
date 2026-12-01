@@ -17,6 +17,7 @@ Current symbology includes:
 - Simplified flight-director cue.
 - Heading / track scale, selected heading bug and drift reference.
 - ILS localizer and glideslope raw-deviation scales, plus an ILS front-course reference on the heading scale.
+- **Conformal runway (experimental):** the runway rectangle, threshold, centreline, the LOC axis with 1 NM ticks, the ILS touchdown point and a glidepath-direction reference, projected from the simulator's own navigation data (see below).
 - Radio altitude, vertical speed, Mach, ground speed and barometric setting.
 - Adjustable translucent combiner pane, edge and bevel, with a restrained night visual profile.
 - Stylised 2D overhead unit with a hinged combiner drawn in perspective, an adjustable eye distance, frame rails and fasteners.
@@ -93,7 +94,7 @@ Use **HDG target source** to compare `auto`, `xplane` and `toliss` on your aircr
 
 ## ILS and interception cues
 
-The LOC and G/S symbols are **raw deviation-dot scales**. They are not a synthetic runway, not a perspective localizer axis, and not the Airbus HUD's approach-reference flight-path / touchdown-point symbology.
+The LOC and G/S symbols are **raw deviation-dot scales**. They are separate from the experimental conformal runway described below, and are not the Airbus HUD's approach-reference flight-path / touchdown-point symbology.
 
 Use the following settings to compare and calibrate the source against the ToLiss PFD:
 
@@ -104,6 +105,33 @@ Use the following settings to compare and calibrate the source against the ToLis
 The G/S scale has been moved inboard to avoid the altitude tape. When the ToLiss ILS flag and front course are available, a course diamond is added to the heading / track scale and the numeric ILS course is shown near the bottom of the display. This makes the inbound-course relationship easier to monitor during an intercept. When groundspeed is sufficient, the display also shows `CRS - TRK`, the wrapped angular difference between the ILS front course and estimated magnetic ground track. This is an angular reference only: it is **not** a lateral intercept solution, intercept director or capture prediction.
 
 If the ILS cues do not agree with the PFD, turn on **Dataref readout** and compare `loc_val_t`, `gs_val_t`, `loc_val_x`, `gs_val_x`, their respective enable flags, and `ils_crs`. Test one source at a time before changing gain or sign. The ToLiss ILS dataref names are independently visible in community inventories / legacy XHSI source, but their units are not defined there; the default gain is therefore a starting point, not a verified conversion. Do not compensate for a wrong source by applying an arbitrary gain or offset until the raw values have been compared.
+
+## Conformal runway, LOC axis and touchdown point (experimental)
+
+When an ILS is tuned on the selected receiver and the aircraft is within range (default 15 NM), the HUD draws the runway in perspective, in the same angular scale as the pitch ladder and FPV:
+
+- the **runway rectangle** (faint fill, bright edges), a bold **landing-threshold bar**, **centreline dashes**, and a dimmer displaced-threshold section if the runway has one;
+- the **LOC axis**: the localizer beam centreline extended back from the threshold, with a tick every nautical mile up to 5 NM;
+- the **ILS touchdown point** (small X): the point on the runway where the glideslope reaches the ground;
+- a **glidepath-direction reference** (small bracket): the direction along the inbound course at the glideslope angle. Placing the FPV on it flies the ILS glidepath direction. It is an angular reference, not a flight-director command;
+- a compact **status row** (`RWY 09  3.4 NM`, or the reason nothing is drawn).
+
+**Where the data comes from.** Nothing is typed in or guessed:
+
+| Data | Source |
+|---|---|
+| Tuned ILS (localizer position, elevation, true front course; glideslope position and angle) | X-Plane's navigation database, via `XPLMFindNavAid` / `XPLMGetNavAidInfo`, looked up from the NAV1 or NAV2 frequency |
+| Runway ends, width, displaced threshold | The airport's `apt.dat`: Custom Scenery packs in `scenery_packs.ini` order, then X-Plane's default file |
+| Aircraft position, true heading / pitch / roll | `sim/flightmodel/position/*` |
+| Pilot eye point | `sim/aircraft/view/acf_peX/Y/Z` (can be switched off) |
+
+`apt.dat` is large, so it is read in 1 MB pieces, one piece per frame, only once an ILS is found within 60 NM; each airport is searched once per session. The status row shows `LOADING APT.DAT` meanwhile. The runway end is chosen from the apt.dat runways by geometry (localizer on the extended axis, course along the runway); the designator in the ILS name is only a tie-breaker.
+
+**When something is missing, the symbol is hidden, not approximated:** no ILS on the frequency, ILS out of range, airport not in any `apt.dat`, or no runway matching the localizer. Without runway data you still get the LOC axis and touchdown point; without a glideslope you get no touchdown point.
+
+**Receiver.** `auto` follows `HSI_source_select_pilot` (NAV1 by default, NAV2 when selected); you can force NAV1 or NAV2 in the settings. Which receiver the ToLiss captain's ILS uses has not been verified in the simulator; check the `RWY rx=` line of the diagnostics.
+
+**Known limits.** Runway elevation comes from the localizer / glideslope elevations in the navigation data (the runway gradient is interpolated between them), not from live terrain. The projection is flat 2D at the HUD's angular scale, so it lines up with the outside world only if the pitch ladder does (use the calibration pattern); it is not an optical, collimated or certified HUD, and it is not an Airbus FLS / F-LOC implementation. Only ILS approaches are supported; VOR, RNAV, GLS and visual approaches show nothing. See `TODO.md` section 6.
 
 ## Data availability and yellow flags
 
@@ -125,7 +153,7 @@ The public Airbus technical article in **FAST 46** describes the HUD's core atti
 This project currently approximates part of the primary display mode: attitude / pitch ladder, FPV, a simplified FD cue, speed and altitude information, FMA, heading / track and raw LOC / G/S deviations. It does **not** yet implement:
 
 - Airbus Total FPA / total-energy chevrons or the dedicated speed-delta symbol.
-- The perspective LOC / F-LOC axis, synthetic runway, runway aiming point or touchdown point.
+- The Airbus perspective LOC / F-LOC axis and approach-reference symbols as such. An experimental, sim-data-driven runway, LOC axis and ILS touchdown point exist (see above); FLS / F-LOC, RNAV and visual approaches, a runway aiming point and the approach-reference flight-path symbol do not.
 - A true Airbus HUD Flight Path Director (FPD) and final-approach FPA reference.
 - Automatic phase-dependent symbology sets / certified declutter logic.
 - Certified HUD optical alignment, collimation, field-of-view geometry or boresight calibration.

@@ -54,6 +54,28 @@ require("graphics")
 
 local EDITION = "XPHUD for FlyWithLua v2.3.0 ToLiss A32X edition"
 
+-- Compatibility guard: the 2D drawing API this script needs.  If a FlyWithLua
+-- build lacks any of it the HUD stays off (and says why) instead of raising an
+-- error on every frame.
+local DRAW_API_OK = true
+do
+    local missing = {}
+    for _, fn in ipairs({ "set_color", "set_width", "draw_line", "draw_triangle",
+                          "draw_circle", "draw_filled_circle" }) do
+        if type(graphics) ~= "table" or type(graphics[fn]) ~= "function" then
+            missing[#missing + 1] = "graphics." .. fn
+        end
+    end
+    for _, fn in ipairs({ "XPLMFindDataRef" }) do
+        if type(_G[fn]) ~= "function" then missing[#missing + 1] = fn end
+    end
+    if #missing > 0 then
+        DRAW_API_OK = false
+        logMsg("XPHUD A32X: required FlyWithLua API missing (" .. table.concat(missing, ", ")
+            .. "); the HUD is disabled")
+    end
+end
+
 if not SUPPORTS_FLOATING_WINDOWS then
     logMsg("XPHUD A32X: this FlyWithLua build has no floating-window/imgui support; "
         .. "the HUD will still draw, but the settings window is unavailable.")
@@ -117,6 +139,11 @@ local DEFAULTS = {
     show_vmarks    = true,    -- VLS, alpha-prot, alpha-max, VMAX, green dot, V1/VR
     show_flags     = true,    -- SPD / ALT / ATT / HDG failure flags
     show_cfg       = false,   -- gear + flap lever
+    show_rwy       = true,    -- conformal runway, LOC axis and touchdown point (sim nav data)
+    rwy_fill       = true,    -- faint fill on the runway surface
+    rwy_nav_source = "auto",  -- auto (HSI source, NAV1 default) | nav1 | nav2
+    rwy_range_nm   = 15,      -- draw the runway only inside this distance
+    rwy_use_eye    = true,    -- project from the pilot eye point (sim acf_pe*) instead of the CG
 }
 
 local PREF_BOUNDS = {
@@ -138,6 +165,7 @@ local PREF_BOUNDS = {
     fd_roll_deg = { 10, 60 },
     hdg_sel_offset = { -10, 10 },
     ils_gain = { 0.25, 4 },
+    rwy_range_nm = { 3, 40 },
 }
 
 local PREF_OPTIONS = {
@@ -145,6 +173,7 @@ local PREF_OPTIONS = {
     fpv_src = { auto = true, xplane = true },
     hdg_sel_source = { auto = true, xplane = true, toliss = true },
     ils_source = { auto = true, xplane = true, toliss = true },
+    rwy_nav_source = { auto = true, nav1 = true, nav2 = true },
 }
 
 local cfg = {}
@@ -205,6 +234,7 @@ local THEME_ORDER = { "green", "modern", "classic" }
 local FPV_ORDER   = { "auto", "xplane" }
 local HDG_SOURCE_ORDER = { "auto", "xplane", "toliss" }
 local ILS_SOURCE_ORDER = { "auto", "xplane", "toliss" }
+local RWY_NAV_ORDER = { "auto", "nav1", "nav2" }
 
 local KT_PER_MS = 1.0 / 0.514444
 local FT_PER_M  = 1.0 / 0.3048
@@ -366,6 +396,20 @@ local INPUTS = {
     { "vz",        {},                                          { "sim/flightmodel/position/local_vz" } },
     { "view_ext",  {},                                          { "sim/graphics/view/view_is_external" } },
     { "running",   {},                                          { "sim/time/total_running_time_sec" } },
+    -- Ownship geometry for the conformal runway: geodetic position and TRUE
+    -- attitude (relative to the local tangent plane), plus the pilot eye point.
+    { "lat",       {},                                          { "sim/flightmodel/position/latitude" } },   -- deg, double
+    { "lon",       {},                                          { "sim/flightmodel/position/longitude" } },  -- deg, double
+    { "elev",      {},                                          { "sim/flightmodel/position/elevation" } },  -- m MSL, double
+    { "tpsi",      {},                                          { "sim/flightmodel/position/true_psi" } },   -- deg true
+    { "ttheta",    {},                                          { "sim/flightmodel/position/true_theta" } }, -- deg, nose up +
+    { "tphi",      {},                                          { "sim/flightmodel/position/true_phi" } },   -- deg, right wing down +
+    { "nav1_freq", {},                                          { "sim/cockpit2/radios/actuators/nav1_frequency_hz" } }, -- 10 kHz units
+    { "nav2_freq", {},                                          { "sim/cockpit2/radios/actuators/nav2_frequency_hz" } },
+    { "hsi_src",   {},                                          { "sim/cockpit2/radios/actuators/HSI_source_select_pilot" } }, -- 0 NAV1, 1 NAV2, 2 GPS
+    { "eye_x",     {},                                          { "sim/aircraft/view/acf_peX" } },           -- m right of acf origin
+    { "eye_y",     {},                                          { "sim/aircraft/view/acf_peY" } },           -- m up
+    { "eye_z",     {},                                          { "sim/aircraft/view/acf_peZ" } },           -- m aft (forward = -z)
 }
 
 local D, SRC, SRC_PATH, SRC_TYPE = {}, {}, {}, {} -- values and selected source metadata
@@ -1901,6 +1945,734 @@ local function draw_calibration(g, cx, cy, S, k, th)
               COL.units, 0.75 * k, 0, true)
 end
 
+-- ------------------------------------------- runway / approach geometry --
+-- Conformal runway, LOC axis and glidepath touchdown point.  Every position is
+-- taken from the simulator's own navigation data, never typed in or guessed:
+--   * the tuned ILS (NAV1 / NAV2 frequency) is looked up with XPLMFindNavAid()
+--     and read with XPLMGetNavAidInfo(): localizer and glideslope position,
+--     elevation, TRUE front course and glideslope angle;
+--   * the runway ends, width and displaced threshold come from the airport's
+--     apt.dat (Custom Scenery in scenery_packs.ini order, then the default
+--     file), i.e. the same data X-Plane builds the visible runway from;
+--   * ownship position, TRUE attitude and the pilot eye point are sim datarefs.
+-- Anything that cannot be resolved hides the affected symbol; nothing is
+-- approximated from a nearest-runway guess.  Read-only: no dataref is written.
+
+-- (Wrapped in its own function: the main chunk is at Lua's 200-local limit.)
+local RWY, RWT, rwy_update, draw_runway, draw_runway_info
+;(function()
+local XPLM_NAV_AIRPORT, XPLM_NAV_ILS, XPLM_NAV_LOC, XPLM_NAV_GS = 1, 8, 16, 32
+local NM = 1852.0
+local DEG = math.pi / 180
+local WGS_A, WGS_E2 = 6378137.0, 0.00669437999014
+local RWY_NEAR = 2.0                      -- near clip plane, m ahead of the eye
+local APT_CHUNK = 1024 * 1024             -- bytes of apt.dat read per frame
+
+RWY = { key = nil, ils = nil, geo = nil, job = nil, apt = {}, icao = nil,
+              want = nil, last_try = -1e9, status = "NO ILS FREQ", rx = 1 }
+
+-- ---- geodesy (pure) -------------------------------------------------------
+
+-- WGS-84 geodetic -> ECEF.  lat/lon in degrees, h in metres.
+local function geo_ecef(lat, lon, h)
+    local p, l = lat * DEG, lon * DEG
+    local sp, cp = math.sin(p), math.cos(p)
+    local n = WGS_A / math.sqrt(1 - WGS_E2 * sp * sp)
+    return { (n + h) * cp * math.cos(l), (n + h) * cp * math.sin(l), (n * (1 - WGS_E2) + h) * sp }
+end
+
+-- East / North axes and local vertical (as ECEF unit vectors) at lat/lon.
+local function enu_axes(lat, lon)
+    local p, l = lat * DEG, lon * DEG
+    local sp, cp, sl, cl = math.sin(p), math.cos(p), math.sin(l), math.cos(l)
+    return { -sl, cl, 0 }, { -sp * cl, -sp * sl, cp }, { cp * cl, cp * sl, sp }
+end
+
+-- Small-distance planar frame (metres east / north of lat0,lon0) and its exact
+-- inverse.  Runway ends, the localizer and every derived point use this one
+-- pair, so apt.dat positions round-trip without scale error; rendering then
+-- goes through ECEF.  Valid for the few tens of km around an airport.
+local function m_per_deg(lat0)
+    local p = lat0 * DEG
+    return 111132.92 - 559.82 * math.cos(2 * p) + 1.175 * math.cos(4 * p),
+           111412.84 * math.cos(p) - 93.5 * math.cos(3 * p) + 0.118 * math.cos(5 * p)
+end
+
+local function geo_en(lat0, lon0, lat, lon)
+    local mlat, mlon = m_per_deg(lat0)
+    return wrap180(lon - lon0) * mlon, (lat - lat0) * mlat
+end
+
+local function en_geo(lat0, lon0, e, n)
+    local mlat, mlon = m_per_deg(lat0)
+    return lat0 + n / mlat, wrap180(lon0 + e / mlon)
+end
+
+local function dot3(a, b) return a[1] * b[1] + a[2] * b[2] + a[3] * b[3] end
+
+-- ---- navigation database (XPLMNavigation) ----------------------------------
+
+local function nav_found(ref) return ref ~= nil and ref ~= false and ref ~= -1 end
+
+local function nav_info(ref)
+    if type(XPLMGetNavAidInfo) ~= "function" then return nil end
+    local t, lat, lon, h, f, hdg, id, name = XPLMGetNavAidInfo(ref)
+    if type(lat) ~= "number" or type(lon) ~= "number" then return nil end
+    return { type = t, lat = lat, lon = lon, h = tonumber(h) or 0, freq = f,
+             hdg = tonumber(hdg) or 0, id = tostring(id or ""), name = tostring(name or "") }
+end
+
+-- Runway designator as apt.dat writes it ("9" / "09" -> "09", "16L" -> "16L").
+local function norm_rwy(s)
+    if not s then return nil end
+    local n, suf = tostring(s):match("^(%d+)([LRCT]?)")
+    if not n then return tostring(s) end
+    return string.format("%02d%s", tonumber(n), suf)
+end
+
+-- ILS component names are "<ICAO> <runway> <type>", e.g. "KSEA 16L ILS-cat-I".
+local function parse_ils_name(name)
+    local s = tostring(name or "") .. " "
+    local icao, rwy = s:match("^(%w+)%s+(%d%d?[LRCT]?)%s")
+    return icao, norm_rwy(rwy)
+end
+
+local function nearest_airport_id(loc)
+    if type(XPLMFindNavAid) ~= "function" then return nil end
+    local ref = XPLMFindNavAid(nil, nil, loc.lat, loc.lon, nil, XPLM_NAV_AIRPORT)
+    if not nav_found(ref) then return nil end
+    local info = nav_info(ref)
+    if not info or info.id == "" then return nil end
+    local e, n = geo_en(loc.lat, loc.lon, info.lat, info.lon)
+    if math.sqrt(e * e + n * n) > 15000 then return nil end
+    return info.id
+end
+
+-- Decode the glideslope navaid "heading": glideslope angle x 100000 + the
+-- localizer true bearing (3.00 deg on 122.53 deg  ->  300122.53).
+local function decode_gs(h)
+    local ang = math.floor(h / 1000) / 100
+    return ang, h - math.floor(h / 1000) * 1000
+end
+
+-- Find the ILS tuned on `freq` (X-Plane units: MHz x 100) nearest to lat/lon.
+-- Returns { loc = navinfo, gs = navinfo-with-.angle or nil } or nil, reason.
+local function resolve_ils(freq, lat, lon)
+    if type(XPLMFindNavAid) ~= "function" or type(XPLMGetNavAidInfo) ~= "function" then
+        return nil, "NO NAV API"
+    end
+    local lr = XPLMFindNavAid(nil, nil, lat, lon, freq, XPLM_NAV_ILS + XPLM_NAV_LOC)
+    if not nav_found(lr) then return nil, "NO ILS ON FREQ" end
+    local loc = nav_info(lr)
+    if not loc or (loc.type ~= XPLM_NAV_ILS and loc.type ~= XPLM_NAV_LOC) then
+        return nil, "NO ILS ON FREQ"
+    end
+    local e, n = geo_en(lat, lon, loc.lat, loc.lon)
+    if math.sqrt(e * e + n * n) > 120 * NM then return nil, "ILS OUT OF RANGE" end
+    local gs
+    local gr = XPLMFindNavAid(nil, nil, loc.lat, loc.lon, freq, XPLM_NAV_GS)
+    if nav_found(gr) then
+        local g = nav_info(gr)
+        if g and g.type == XPLM_NAV_GS then
+            local ang, brg = decode_gs(g.hdg)
+            local ge, gn = geo_en(loc.lat, loc.lon, g.lat, g.lon)
+            -- Accept the glideslope only if it belongs to this localizer: same
+            -- course, close by, plausible angle.
+            if ang >= 1.5 and ang <= 6 and math.abs(wrap180(brg - loc.hdg)) < 3
+               and math.sqrt(ge * ge + gn * gn) < 8000 then
+                g.angle = ang
+                gs = g
+            end
+        end
+    end
+    return { loc = loc, gs = gs }
+end
+
+-- ---- apt.dat reader ---------------------------------------------------------
+-- apt.dat is far too large to load: it is scanned in APT_CHUNK pieces, one
+-- piece per frame, only once an ILS is resolved and the aircraft is close.
+
+-- apt.dat row 100 (land runway): width, ..., then 9 fields per runway end
+-- (number, lat, lon, displaced threshold, overrun, ...), see the 1100/1200 spec.
+local function apt_parse_runway(line)
+    local t = {}
+    for w in line:gmatch("%S+") do t[#t + 1] = w end
+    if t[1] ~= "100" or #t < 21 then return nil end
+    local r = { width = tonumber(t[2]), e = {
+        { num = t[9],  lat = tonumber(t[10]), lon = tonumber(t[11]), disp = tonumber(t[12]) or 0 },
+        { num = t[18], lat = tonumber(t[19]), lon = tonumber(t[20]), disp = tonumber(t[21]) or 0 } } }
+    for i = 1, 2 do
+        if not (r.e[i].lat and r.e[i].lon) then return nil end
+    end
+    if not r.width or r.width <= 0 then return nil end
+    return r
+end
+
+-- Priority order X-Plane uses: scenery_packs.ini top to bottom, then the
+-- default file.  Disabled packs and *markers* are skipped.
+local function apt_sources()
+    local base = SYSTEM_DIRECTORY or ""
+    local list = {}
+    local f = io.open(base .. "Custom Scenery/scenery_packs.ini", "r")
+    if f then
+        for line in f:lines() do
+            line = line:gsub("\r", "")
+            local p = line:match("^SCENERY_PACK%s+(.-)%s*$")
+            if p and p:sub(1, 1) ~= "*" then
+                if p:sub(-1) ~= "/" and p:sub(-1) ~= "\\" then p = p .. "/" end
+                local abs = p:match("^/") or p:match("^%a:") or p:match("^\\\\")
+                list[#list + 1] = (abs and p or (base .. p)) .. "Earth nav data/apt.dat"
+            end
+        end
+        f:close()
+    end
+    list[#list + 1] = base .. "Resources/default scenery/default apt dat/Earth nav data/apt.dat"
+    return list
+end
+
+local function apt_new_job(icao, sources)
+    return { icao = (icao or ""):gsub("[^%w]", ""), sources = sources or apt_sources(), si = 0,
+             fh = nil, tail = "", state = "seek", rows = {}, found = false, done = false }
+end
+
+-- Feed one piece of a file to the job.  Returns true once the airport block
+-- has been read completely.
+local function apt_feed(job, data, eof)
+    local text = job.tail .. (data or "")
+    job.tail = ""
+    if job.state == "seek" then
+        local pat = "\n1[ \t]+%-?[%d%.]+[ \t]+%d+[ \t]+%d+[ \t]+" .. job.icao .. "[ \t\r\n]"
+        local _, e = text:find(pat)
+        if not e then
+            if not eof then job.tail = text:sub(-160) end      -- header may straddle the edge
+            return false
+        end
+        job.state, job.found, job.skip_line = "collect", true, true
+        text = text:sub(e)
+    end
+    if job.skip_line then                                       -- rest of the header line
+        local nl = text:find("\n", 1, true)
+        if not nl then return eof and true or false end
+        text, job.skip_line = text:sub(nl + 1), false
+    end
+    local pos = 1
+    while true do
+        local nl = text:find("\n", pos, true)
+        local line
+        if nl then
+            line, pos = text:sub(pos, nl - 1), nl + 1
+        elseif eof then
+            line, pos = text:sub(pos), #text + 1
+        else
+            job.tail = text:sub(pos)
+            return false
+        end
+        line = line:gsub("\r", "")
+        local code = line:match("^(%d+)")
+        if code == "1" or code == "16" or code == "17" or code == "99" then return true end
+        if code == "100" then
+            local r = apt_parse_runway(line)
+            if r then job.rows[#job.rows + 1] = r end
+        end
+        if not nl then return true end
+    end
+end
+
+-- One unit of work: open the next file, or read and scan one chunk.
+local function apt_step(job)
+    if job.done then return end
+    if not job.fh then
+        job.si = job.si + 1
+        if job.si > #job.sources then job.done = true; return end
+        job.fh = io.open(job.sources[job.si], "rb")
+        job.tail, job.state, job.skip_line = "\n", "seek", false
+        job.src = job.fh and job.sources[job.si] or nil
+        return
+    end
+    local data = job.fh:read(APT_CHUNK)
+    local finished = apt_feed(job, data, data == nil)
+    if finished then
+        job.fh:close(); job.fh = nil; job.done = true
+    elseif data == nil then
+        job.fh:close(); job.fh = nil                            -- not in this file: next one
+        job.found = false
+    end
+end
+
+-- ---- runway selection and approach geometry (pure) --------------------------
+
+-- Choose the runway end this localizer serves.  The localizer must lie on the
+-- runway axis beyond the far end and its course must follow the runway; the
+-- designator in the ILS name is only a tie-breaker, never trusted alone.
+local function pick_runway(rows, loc, want)
+    local best, bscore
+    for _, r in ipairs(rows or {}) do
+        for i = 1, 2 do
+            local a, b = r.e[i], r.e[3 - i]
+            local ae, an = geo_en(loc.lat, loc.lon, a.lat, a.lon)
+            local be, bn = geo_en(loc.lat, loc.lon, b.lat, b.lon)
+            local de, dn = be - ae, bn - an
+            local len = math.sqrt(de * de + dn * dn)
+            if len > 100 then
+                local ue, un = de / len, dn / len
+                local hdg = wrap360(math.deg(atan2(ue, un)))
+                local s_l = (0 - ae) * ue + (0 - an) * un          -- localizer, metres from end A
+                local cross = (0 - ae) * un - (0 - an) * ue       -- lateral offset of the localizer
+                if math.abs(wrap180(hdg - loc.hdg)) <= 20 and math.abs(cross) < 500
+                   and s_l > 0.5 * len and s_l < len + 3000 then
+                    local score = math.abs(cross)
+                    local match = want ~= nil and norm_rwy(a.num) == want
+                    if match then score = score - 10000 end
+                    if not bscore or score < bscore then
+                        bscore = score
+                        best = { width = r.width, a = a, b = b, ae = ae, an = an, be = be, bn = bn,
+                                 len = len, ue = ue, un = un, hdg = hdg, num = norm_rwy(a.num),
+                                 name_match = match, s_loc = s_l }
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Build the world-fixed geometry (ECEF points) from the ILS and, if known, the
+-- runway.  Local metres are east / north of the localizer antenna.
+local function build_geo(ils, rwy)
+    local loc, gs = ils.loc, ils.gs
+    local g = { lat0 = loc.lat, lon0 = loc.lon, course = loc.hdg, gs_angle = gs and gs.angle,
+                loc_id = loc.id, pts = {} }
+    local cue, cun = math.sin(loc.hdg * DEG), math.cos(loc.hdg * DEG)
+    g.cu = { cue, cun }
+    local function pt(e, n, h)
+        local la, lo = en_geo(loc.lat, loc.lon, e, n)
+        return geo_ecef(la, lo, h)
+    end
+    local td_s, td_h
+    if gs then
+        local ge, gn = geo_en(loc.lat, loc.lon, gs.lat, gs.lon)
+        td_s, td_h = ge * cue + gn * cun, gs.h          -- GS antenna abeam point on the LOC axis
+        g.td = pt(td_s * cue, td_s * cun, td_h)
+        g.td_s = td_s
+    end
+
+    local axis_s, axis_h = td_s, td_h or loc.h
+    if rwy then
+        local ue, un, w = rwy.ue, rwy.un, rwy.width
+        local re, rn = un, -ue                            -- right-hand normal of the runway
+        local s_ref, h_ref, slope = rwy.s_loc, loc.h, 0
+        if gs then
+            local ge, gn = geo_en(loc.lat, loc.lon, gs.lat, gs.lon)
+            local s_g = (ge - rwy.ae) * ue + (gn - rwy.an) * un
+            s_ref, h_ref = s_g, gs.h
+            if math.abs(rwy.s_loc - s_g) > 500 then
+                slope = (loc.h - gs.h) / (rwy.s_loc - s_g)
+                if math.abs(slope) > 0.04 then slope = 0 end   -- implausible gradient: keep it flat
+            end
+        end
+        local function h_at(s) return h_ref + slope * (s - s_ref) end
+        local disp = math.max(0, math.min(rwy.a.disp or 0, rwy.len * 0.6))
+        local function corner(s, side)
+            local e = rwy.ae + ue * s + re * side * w / 2
+            local n = rwy.an + un * s + rn * side * w / 2
+            return pt(e, n, h_at(s))
+        end
+        local function centre(s) return pt(rwy.ae + ue * s, rwy.an + un * s, h_at(s)) end
+        g.rwy = {
+            num = rwy.num, width = w, len = rwy.len, disp = disp, hdg = rwy.hdg, slope = slope,
+            name_match = rwy.name_match, thr_h = h_at(disp),
+            a_l = corner(0, -1), a_r = corner(0, 1), t_l = corner(disp, -1), t_r = corner(disp, 1),
+            b_l = corner(rwy.len, -1), b_r = corner(rwy.len, 1),
+            t_c = centre(disp), b_c = centre(rwy.len), centre = centre,
+            land_len = rwy.len - disp,
+        }
+        local te, tn = rwy.ae + ue * disp, rwy.an + un * disp
+        axis_s, axis_h = te * cue + tn * cun, h_at(disp)
+        g.thr_e, g.thr_n = te, tn
+    elseif td_s then
+        g.thr_e, g.thr_n = td_s * cue, td_s * cun
+    end
+    if axis_s then
+        g.axis_pt = function(s_back)                       -- point on the LOC axis, metres before the start
+            local s = axis_s - s_back
+            return pt(s * cue, s * cun, axis_h)
+        end
+    end
+    g.ref_lat, g.ref_lon = en_geo(loc.lat, loc.lon, g.thr_e or 0, g.thr_n or 0)
+    return g
+end
+
+-- ---- camera ---------------------------------------------------------------
+
+-- Body axes (forward, right, up) in local east/north/up for true heading psi,
+-- pitch theta (nose up +) and roll phi (right wing down +).
+local function body_basis(psi, theta, phi)
+    local s, c = math.sin(psi * DEG), math.cos(psi * DEG)
+    local st, ct = math.sin(theta * DEG), math.cos(theta * DEG)
+    local sp, cp = math.sin(phi * DEG), math.cos(phi * DEG)
+    local f = { s * ct, c * ct, st }
+    local r0 = { c, -s, 0 }
+    local u0 = { -s * st, -c * st, ct }
+    return f,
+        { r0[1] * cp - u0[1] * sp, r0[2] * cp - u0[2] * sp, r0[3] * cp - u0[3] * sp },
+        { u0[1] * cp + r0[1] * sp, u0[2] * cp + r0[2] * sp, u0[3] * cp + r0[3] * sp }
+end
+
+-- Returns cam(P) -> xb, yb, zb (metres forward / right / up of the eye) for a
+-- world point P (ECEF).  `eye` = { forward, right, up } offset from the aircraft
+-- origin in metres.
+local function make_camera(lat, lon, elev, psi, theta, phi, eye)
+    local A = geo_ecef(lat, lon, elev)
+    local E, N, U = enu_axes(lat, lon)
+    local f, r, u = body_basis(psi, theta, phi)
+    return function(P)
+        local d = { P[1] - A[1], P[2] - A[2], P[3] - A[3] }
+        local e, n, up = dot3(d, E), dot3(d, N), dot3(d, U)
+        return e * f[1] + n * f[2] + up * f[3] - eye[1],
+               e * r[1] + n * r[2] + up * r[3] - eye[2],
+               e * u[1] + n * u[2] + up * u[3] - eye[3]
+    end, f, r, u
+end
+
+-- ---- clipping (pure) ----------------------------------------------------------
+
+local function clip_seg_near(a, b)
+    if a[1] < RWY_NEAR and b[1] < RWY_NEAR then return nil end
+    if a[1] >= RWY_NEAR and b[1] >= RWY_NEAR then return a, b end
+    local t = (RWY_NEAR - a[1]) / (b[1] - a[1])
+    local m = { RWY_NEAR, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t }
+    if a[1] < RWY_NEAR then return m, b end
+    return a, m
+end
+
+-- Liang-Barsky against win = { x0, y0, x1, y1 }.
+local function clip_line(win, x1, y1, x2, y2)
+    local t0, t1 = 0, 1
+    local dx, dy = x2 - x1, y2 - y1
+    local p = { -dx, dx, -dy, dy }
+    local q = { x1 - win[1], win[3] - x1, y1 - win[2], win[4] - y1 }
+    for i = 1, 4 do
+        if p[i] == 0 then
+            if q[i] < 0 then return nil end
+        else
+            local t = q[i] / p[i]
+            if p[i] < 0 then
+                if t > t1 then return nil end
+                if t > t0 then t0 = t end
+            else
+                if t < t0 then return nil end
+                if t < t1 then t1 = t end
+            end
+        end
+    end
+    return x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy
+end
+
+-- Sutherland-Hodgman: keep the part of poly where inside(p) >= 0; `cut` returns
+-- the crossing point of an edge with the boundary.
+local function clip_poly(poly, inside, cut)
+    local out = {}
+    local n = #poly
+    for i = 1, n do
+        local a, b = poly[i], poly[(i % n) + 1]
+        local ia, ib = inside(a) >= 0, inside(b) >= 0
+        if ia then out[#out + 1] = a end
+        if ia ~= ib then out[#out + 1] = cut(a, b) end
+    end
+    return out
+end
+
+local function clip_poly_near(poly)
+    return clip_poly(poly, function(p) return p[1] - RWY_NEAR end, function(a, b)
+        local t = (RWY_NEAR - a[1]) / (b[1] - a[1])
+        return { RWY_NEAR, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t }
+    end)
+end
+
+local function clip_poly_rect(poly, win)
+    local function side(ix, bound, sign)
+        return function(p) return (p[ix] - bound) * sign end
+    end
+    local function cutter(ix, bound)
+        return function(a, b)
+            local t = (bound - a[ix]) / (b[ix] - a[ix])
+            return { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t }
+        end
+    end
+    local p = poly
+    local planes = { { 1, win[1], 1 }, { 1, win[3], -1 }, { 2, win[2], 1 }, { 2, win[4], -1 } }
+    for _, pl in ipairs(planes) do
+        if #p < 3 then return {} end
+        p = clip_poly(p, side(pl[1], pl[2], pl[3]), cutter(pl[1], pl[2]))
+    end
+    return p
+end
+
+-- ---- state update (once per frame, cheap) -------------------------------------
+
+local function rwy_receiver()
+    if cfg.rwy_nav_source == "nav1" then return 1 end
+    if cfg.rwy_nav_source == "nav2" then return 2 end
+    if D.hsi_src == 1 then return 2 end                       -- HSI source: 0 NAV1, 1 NAV2, 2 GPS
+    return 1
+end
+
+local function rwy_reset(status)
+    RWY.ils, RWY.geo, RWY.job, RWY.icao, RWY.want, RWY.tried_alt = nil, nil, nil, nil, nil, nil
+    RWY.status = status
+end
+
+function rwy_update()
+    local rx = rwy_receiver()
+    RWY.rx = rx
+    local freq = (rx == 2) and D.nav2_freq or D.nav1_freq
+    local lat, lon = D.lat, D.lon
+    if not (lat and lon) or not freq or freq < 10800 or freq > 11200 then
+        RWY.key = nil
+        rwy_reset("NO ILS FREQ")
+        return
+    end
+    local now = D.running or 0
+    if RWY.key ~= freq then
+        RWY.key = freq
+        rwy_reset("SEARCHING ILS")
+        RWY.last_try = -1e9
+    end
+    if not RWY.ils then
+        if now - RWY.last_try < 5 then return end
+        RWY.last_try = now
+        local ils, why = resolve_ils(freq, lat, lon)
+        if not ils then RWY.status = why; return end
+        RWY.ils = ils
+        RWY.status = "ILS " .. ils.loc.id
+    end
+    local loc = RWY.ils.loc
+    local e, n = geo_en(lat, lon, loc.lat, loc.lon)
+    RWY.dist_loc = math.sqrt(e * e + n * n)
+    if RWY.dist_loc > 120 * NM then
+        RWY.key = nil
+        rwy_reset("ILS OUT OF RANGE")
+        return
+    end
+    if RWY.geo and RWY.geo.complete then return end
+
+    if not RWY.icao then
+        local icao, rname = parse_ils_name(loc.name)
+        RWY.icao = icao or nearest_airport_id(loc)
+        RWY.want = rname
+        if not RWY.geo then RWY.geo = build_geo(RWY.ils, nil) end   -- axis + touchdown point right away
+        if not RWY.icao then
+            RWY.geo.complete = true
+            RWY.status = "NO AIRPORT ID"
+            return
+        end
+    end
+    local entry = RWY.apt[RWY.icao]
+    if entry == nil then
+        if RWY.dist_loc > 60 * NM then return end             -- not worth scanning yet
+        if not RWY.job then RWY.job = apt_new_job(RWY.icao) end
+        RWY.status = "LOADING APT.DAT"
+        apt_step(RWY.job)
+        if not RWY.job.done then return end
+        entry = { rows = RWY.job.found and RWY.job.rows or false, src = RWY.job.src }
+        RWY.apt[RWY.icao] = entry
+        RWY.job = nil
+    end
+    if not entry.rows and not RWY.tried_alt then
+        RWY.tried_alt = true
+        local alt = nearest_airport_id(loc)
+        if alt and alt ~= RWY.icao then RWY.icao = alt; return end
+    end
+    RWY.apt_src = entry.src
+    if not entry.rows then
+        RWY.geo.complete = true
+        RWY.status = "NO AIRPORT DATA " .. tostring(RWY.icao)
+        return
+    end
+    local pick = pick_runway(entry.rows, loc, RWY.want)
+    if pick then
+        RWY.geo = build_geo(RWY.ils, pick)
+        RWY.status = "RWY " .. tostring(pick.num)
+    else
+        RWY.status = "NO MATCHING RWY " .. tostring(RWY.icao)
+    end
+    RWY.geo.complete = true
+end
+
+-- ---- drawing --------------------------------------------------------------------
+
+local function rwy_eye()
+    if cfg.rwy_use_eye and D.eye_x and D.eye_y and D.eye_z then
+        return { -D.eye_z, D.eye_x, D.eye_y }                -- acf frame: x right, y up, z aft
+    end
+    return { 0, 0, 0 }
+end
+
+-- Project `cam`-space points of a polyline / segment and draw them clipped.
+local function rw_seg(ctx, P, Q, w, a)
+    local x1, y1, z1 = ctx.cam(P)
+    local x2, y2, z2 = ctx.cam(Q)
+    local pa, pb = clip_seg_near({ x1, y1, z1 }, { x2, y2, z2 })
+    if not pa then return end
+    local sx1, sy1 = ctx.cx + ctx.F * pa[2] / pa[1], ctx.cy - ctx.F * pa[3] / pa[1]
+    local sx2, sy2 = ctx.cx + ctx.F * pb[2] / pb[1], ctx.cy - ctx.F * pb[3] / pb[1]
+    local ax, ay, bx, by = clip_line(ctx.win, sx1, sy1, sx2, sy2)
+    if ax then d_line_a(ax, ay, bx, by, COL.ils, w, a) end
+end
+
+local function rw_fill(ctx, pts, a)
+    local poly = {}
+    for i, P in ipairs(pts) do
+        local x, y, z = ctx.cam(P)
+        poly[i] = { x, y, z }
+    end
+    poly = clip_poly_near(poly)
+    if #poly < 3 then return end
+    local sp = {}
+    for i, p in ipairs(poly) do
+        sp[i] = { ctx.cx + ctx.F * p[2] / p[1], ctx.cy - ctx.F * p[3] / p[1] }
+    end
+    sp = clip_poly_rect(sp, ctx.win)
+    for i = 2, #sp - 1 do
+        d_tri_f(sp[1][1], sp[1][2], sp[i][1], sp[i][2], sp[i + 1][1], sp[i + 1][2], COL.ils, a)
+    end
+end
+
+-- Screen position of a world point, or nil when behind the eye / outside the window.
+local function rw_point(ctx, P)
+    local x, y, z = ctx.cam(P)
+    if x < RWY_NEAR then return nil end
+    local sx, sy = ctx.cx + ctx.F * y / x, ctx.cy - ctx.F * z / x
+    if sx < ctx.win[1] or sx > ctx.win[3] or sy < ctx.win[2] or sy > ctx.win[4] then return nil end
+    return sx, sy
+end
+
+local function lerp3(a, b, t)
+    return { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t }
+end
+
+function draw_runway(cx, cy, S, k, th)
+    local g = RWY.geo
+    if not cfg.show_rwy or not g then return end
+    local lat, lon, elev = D.lat, D.lon, D.elev
+    local psi, theta, phi = D.tpsi, D.ttheta, D.tphi
+    if not (lat and lon and elev and psi and theta and phi) then return end
+    local e, n = geo_en(lat, lon, g.ref_lat, g.ref_lon)
+    local dist = math.sqrt(e * e + n * n)
+    if dist > cfg.rwy_range_nm * NM then return end
+
+    local cam, fb, rb, ub = make_camera(lat, lon, elev, psi, theta, phi, rwy_eye())
+    local ppd = 0.4 * S / math.max(cfg.ladder_deg, 1)         -- same angular scale as the ladder and FPV
+    local ctx = { cam = cam, cx = cx, cy = cy, F = ppd / DEG,
+                  win = { cx - 0.47 * S, cy - 0.40 * S, cx + 0.47 * S, cy + 0.46 * S } }
+    local lw = math.max(1, th * 0.8)
+
+    local r = g.rwy
+    if r then
+        if cfg.rwy_fill then
+            rw_fill(ctx, { r.a_l, r.a_r, r.t_r, r.t_l }, 0.04)
+            rw_fill(ctx, { r.t_l, r.t_r, r.b_r, r.b_l }, 0.10)
+        end
+        rw_seg(ctx, r.t_l, r.b_l, lw, 0.9)
+        rw_seg(ctx, r.t_r, r.b_r, lw, 0.9)
+        rw_seg(ctx, r.b_l, r.b_r, lw, 0.9)
+        rw_seg(ctx, r.t_l, r.t_r, th * 1.4, 1.0)              -- landing threshold bar
+        if r.disp > 1 then                                     -- displaced part: not for landing
+            rw_seg(ctx, r.a_l, r.t_l, lw, 0.45)
+            rw_seg(ctx, r.a_r, r.t_r, lw, 0.45)
+            rw_seg(ctx, r.a_l, r.a_r, lw, 0.45)
+        end
+        local dash = math.max(30, r.land_len / 50)
+        local cnt = math.floor(r.land_len / (2 * dash))
+        for i = 0, cnt - 1 do                                  -- centreline dashes
+            local s0 = r.disp + (2 * i + 0.5) * dash
+            rw_seg(ctx, r.centre(s0), r.centre(s0 + dash), lw, 0.7)
+        end
+    end
+
+    if g.axis_pt then                                          -- LOC axis + 1 NM ticks
+        local len = math.min(cfg.rwy_range_nm, 12) * NM
+        local a = g.axis_pt(0)
+        local steps = 24
+        local prev = a
+        for i = 1, steps do
+            local q = g.axis_pt(len * i / steps)
+            rw_seg(ctx, prev, q, math.max(1, th * 0.6), 0.65)
+            prev = q
+        end
+        for nm = 1, math.min(5, math.floor(len / NM)) do
+            local c = g.axis_pt(nm * NM)
+            -- tick perpendicular to the axis in the local horizontal plane
+            local E, N = enu_axes(g.lat0, g.lon0)
+            local ce, cn = g.cu[1], g.cu[2]
+            local tick = 45
+            local function off(sgn)
+                return { c[1] + sgn * tick * (E[1] * cn - N[1] * ce), c[2] + sgn * tick * (E[2] * cn - N[2] * ce),
+                         c[3] + sgn * tick * (E[3] * cn - N[3] * ce) }
+            end
+            rw_seg(ctx, off(-1), off(1), math.max(1, th * 0.6), 0.8)
+        end
+    end
+
+    if g.td then                                               -- ILS touchdown reference point
+        local x, y = rw_point(ctx, g.td)
+        if x then
+            local h = 0.012 * S
+            d_line(x - h, y - h, x + h, y + h, COL.ils, th)
+            d_line(x - h, y + h, x + h, y - h, COL.ils, th)
+        end
+    end
+
+    if g.gs_angle then                                         -- glidepath direction reference
+        local cu = g.cu
+        local ga = g.gs_angle * DEG
+        local d = { cu[1] * math.cos(ga), cu[2] * math.cos(ga), -math.sin(ga) }
+        local xb, yb, zb = dot3(d, fb), dot3(d, rb), dot3(d, ub)
+        if xb > 0.05 then
+            local x, y = cx + ctx.F * yb / xb, cy - ctx.F * zb / xb
+            if x > ctx.win[1] and x < ctx.win[3] and y > ctx.win[2] and y < ctx.win[4] then
+                local a, b, t = 0.012 * S, 0.034 * S, 0.010 * S
+                d_line(x - b, y, x - a, y, COL.ils, th)
+                d_line(x + a, y, x + b, y, COL.ils, th)
+                d_line(x - b, y - t, x - b, y, COL.ils, th)
+                d_line(x + b, y - t, x + b, y, COL.ils, th)
+            end
+        end
+    end
+end
+
+-- Compact status row under the LOC scale: runway, distance to its threshold.
+function draw_runway_info(cx, cy, S, k)
+    if not cfg.show_rwy or RWY.status == "NO ILS FREQ" then return end
+    local g = RWY.geo
+    local txt
+    if g and g.rwy and D.lat and D.lon then
+        local e, n = geo_en(D.lat, D.lon, g.ref_lat, g.ref_lon)
+        local dist = math.sqrt(e * e + n * n) / NM
+        if dist > cfg.rwy_range_nm then return end
+        txt = string.format("RWY %s  %.1f NM", g.rwy.num, dist)
+    elseif g and RWY.status:find("^RWY") == nil and RWY.status:find("^ILS") == nil then
+        txt = RWY.status
+    elseif RWY.status == "LOADING APT.DAT" or RWY.status:find("^NO ") then
+        txt = RWY.status
+    else
+        return
+    end
+    draw_text(cx, cy + 0.368 * S, txt, COL.units, 0.8 * k, 0)
+end
+
+RWT = {
+    geo_en = geo_en, en_geo = en_geo, geo_ecef = geo_ecef,
+    decode_gs = decode_gs, parse_ils_name = parse_ils_name, norm_rwy = norm_rwy,
+    apt_parse_runway = apt_parse_runway, apt_new_job = apt_new_job, apt_feed = apt_feed,
+    apt_step = apt_step, apt_sources = apt_sources, pick_runway = pick_runway,
+    build_geo = build_geo, make_camera = make_camera, body_basis = body_basis,
+    clip_line = clip_line, clip_poly_rect = clip_poly_rect, clip_poly_near = clip_poly_near,
+    clip_seg_near = clip_seg_near, resolve_ils = resolve_ils,
+    set_apt_chunk = function(n) APT_CHUNK = n end,
+}
+end)() -- runway module
+
 local FLAP_LABEL = { [0] = "0", "1", "2", "3", "FULL" }
 
 local function draw_cfg(cx, cy, S, k)
@@ -1957,6 +2729,20 @@ local function draw_debug(cx, cy, S, k)
             if s and s:find("%S") then rows[#rows + 1] = string.format("FMA%d%s [%d] %s", i, c, #s, s) end
         end
     end
+    rows[#rows + 1] = string.format("RWY rx=NAV%d f=%s  %s", RWY.rx or 0,
+        tostring(RWY.key), tostring(RWY.status))
+    if RWY.ils then
+        local l, g = RWY.ils.loc, RWY.ils.gs
+        rows[#rows + 1] = string.format("RWY loc %s crs=%.2f h=%.0fm", l.id, l.hdg, l.h)
+        rows[#rows + 1] = string.format("RWY name '%s' apt=%s", l.name, tostring(RWY.icao))
+        rows[#rows + 1] = g and string.format("RWY gs %.2f deg h=%.0fm", g.angle, g.h) or "RWY gs none"
+    end
+    if RWY.geo and RWY.geo.rwy then
+        local r = RWY.geo.rwy
+        rows[#rows + 1] = string.format("RWY %s L=%.0f W=%.0f disp=%.0f slope=%.2f%%", r.num,
+            r.len, r.width, r.disp, r.slope * 100)
+    end
+    if RWY.apt_src then rows[#rows + 1] = "RWY apt.dat " .. RWY.apt_src:gsub(".*/Custom Scenery/", "CS/") end
     local colh = 34
     local col, perc = 0, 0
     for _, r in ipairs(rows) do
@@ -2055,6 +2841,20 @@ local function draw_startup_splash(cx, cy, S, k)
            green, math.max(2, 2.2*k))
 end
 
+-- Each element group runs in its own pcall: one bad value or a bug in one
+-- group must not blank the rest of the HUD.  Errors are logged a few times only.
+local safe_errors = {}
+local function safe(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok then
+        local n = (safe_errors[name] or 0) + 1
+        safe_errors[name] = n
+        if n <= 3 then
+            logMsg("XPHUD A32X: " .. name .. " error (" .. n .. "): " .. tostring(err))
+        end
+    end
+end
+
 local function draw_hud_elements(deploy_progress, show_splash)
     COL = PALETTES[cfg.theme] or PALETTES.green
     MASTER_A = cfg.hud_alpha or 1.0
@@ -2097,12 +2897,15 @@ local function draw_hud_elements(deploy_progress, show_splash)
     -- the projector window stays unlit but the combiner remains visible.
     local powered = v_ias or v_alt or v_att or v_hdg
     MASTER_A = 1.0
-    local g = draw_combiner_assembly(cx, cy, S, k, swing, fade,
-                                     powered and (cfg.hud_alpha or 1.0) * symbol_alpha or 0)
+    local g
+    safe("combiner", function()
+        g = draw_combiner_assembly(cx, cy, S, k, swing, fade,
+                                   powered and (cfg.hud_alpha or 1.0) * symbol_alpha or 0)
+    end)
     MASTER_A = (cfg.hud_alpha or 1.0) * symbol_alpha
 
     if calibration_on then
-        draw_calibration(g, cx, cy, S, k, th)
+        if g then safe("calibration", draw_calibration, g, cx, cy, S, k, th) end
         return
     end
     if not powered then
@@ -2112,32 +2915,37 @@ local function draw_hud_elements(deploy_progress, show_splash)
     if symbol_alpha <= 0.001 then return end
 
     local pitch, roll = D.pitch or 0, D.roll or 0
-    local gamma, drift = fpv_angles()
+    local gamma, drift
+    safe("fpv_angles", function() gamma, drift = fpv_angles() end)
 
+    if cfg.show_rwy then safe("runway state", rwy_update) end
     if v_att then
-        if cfg.show_horizon then draw_horizon(cx, cy, S, k, th, pitch, roll) end
-        if cfg.show_bank    then draw_bank(cx, cy, S, k, th, roll, D.slip) end
-        if cfg.show_fpv and gamma then draw_fpv(cx, cy, S, k, th, pitch, roll, gamma, drift) end
-        if cfg.show_fd      then draw_fd(cx, cy, S, k, th) end
+        if cfg.show_rwy     then safe("runway", draw_runway, cx, cy, S, k, th) end
+        if cfg.show_horizon then safe("horizon", draw_horizon, cx, cy, S, k, th, pitch, roll) end
+        if cfg.show_bank    then safe("bank", draw_bank, cx, cy, S, k, th, roll, D.slip) end
+        if cfg.show_fpv and gamma then safe("fpv", draw_fpv, cx, cy, S, k, th, pitch, roll, gamma, drift) end
+        if cfg.show_fd      then safe("fd", draw_fd, cx, cy, S, k, th) end
     end
-    if cfg.show_center then draw_center(cx, cy, S, th) end
+    if cfg.show_center then safe("center", draw_center, cx, cy, S, th) end
 
-    if cfg.show_spd and v_ias then draw_speed(cx, cy, S, k, th) end
-    if cfg.show_alt and v_alt then draw_alt(cx, cy, S, k, th) end
-    if cfg.show_vs  and v_alt then draw_vs(cx, cy, S, k) end
-    draw_side_info(cx, cy, S, k)
-    if cfg.show_hdg and v_hdg then draw_hdg(cx, cy, S, k, th, drift, pitch, roll) end
-    if cfg.show_ils  then draw_ils(cx, cy, S, k, th) end
-    if cfg.show_ralt then draw_ralt(cx, cy, S, k, th) end
-    if cfg.show_fma  then draw_fma(cx, cy, S, k, th) end
-    if cfg.show_cfg  then draw_cfg(cx, cy, S, k) end
-    if cfg.show_flags then draw_flags(cx, cy, S, k, th, v_ias, v_alt, v_att, v_hdg) end
-    if cfg.show_debug then draw_debug(cx, cy, S, k) end
+    if cfg.show_spd and v_ias then safe("speed", draw_speed, cx, cy, S, k, th) end
+    if cfg.show_alt and v_alt then safe("altitude", draw_alt, cx, cy, S, k, th) end
+    if cfg.show_vs  and v_alt then safe("vs", draw_vs, cx, cy, S, k) end
+    safe("side info", draw_side_info, cx, cy, S, k)
+    if cfg.show_hdg and v_hdg then safe("heading", draw_hdg, cx, cy, S, k, th, drift, pitch, roll) end
+    if cfg.show_ils  then safe("ils", draw_ils, cx, cy, S, k, th) end
+    if cfg.show_rwy  then safe("runway info", draw_runway_info, cx, cy, S, k) end
+    if cfg.show_ralt then safe("ralt", draw_ralt, cx, cy, S, k, th) end
+    if cfg.show_fma  then safe("fma", draw_fma, cx, cy, S, k, th) end
+    if cfg.show_cfg  then safe("cfg", draw_cfg, cx, cy, S, k) end
+    if cfg.show_flags then safe("flags", draw_flags, cx, cy, S, k, th, v_ias, v_alt, v_att, v_hdg) end
+    if cfg.show_debug then safe("debug", draw_debug, cx, cy, S, k) end
 end
 
 -- Top-level draw callback: guarded so a runtime error can never disable
 -- FlyWithLua as a whole.
 function xa32_draw()
+    if not DRAW_API_OK then return end
     SH = SCREEN_HIGHT
     local ok, err = pcall(function()
         read_inputs()
@@ -2319,6 +3127,7 @@ local ELEMENTS = {
     { "show_baro",    "Baro setting" },            { "show_targets","Selected SPD / ALT / HDG" },
     { "show_trend",   "Speed trend" },             { "show_vmarks", "Speed limits (VLS, a-PROT, VMAX...)" },
     { "show_flags",   "Failure flags" },           { "show_cfg",    "Gear / flap lever" },
+    { "show_rwy",     "Runway + LOC axis (sim nav data)" },
 }
 
 local function settings_body()
@@ -2435,6 +3244,18 @@ local function settings_body()
     caption("auto = use ToLiss when its deviation flags are valid; otherwise X-Plane")
     changed, v = imgui.SliderFloat("ILS deviation gain", cfg.ils_gain, 0.25, 4.0, "%.2f")
     if changed then cfg.ils_gain = v; settings_dirty = true end
+    if imgui.Button("Runway NAV receiver: " .. cfg.rwy_nav_source) then
+        cfg.rwy_nav_source = cycle(RWY_NAV_ORDER, cfg.rwy_nav_source); settings_dirty = true
+    end
+    caption("auto = HSI source selector (NAV1 unless NAV2 selected); the ILS is looked up")
+    caption("in X-Plane's nav database from that receiver's tuned frequency")
+    changed, v = imgui.Checkbox("Runway fill", cfg.rwy_fill)
+    if changed then cfg.rwy_fill = v; settings_dirty = true end
+    imgui.SameLine(250)
+    changed, v = imgui.Checkbox("Project from pilot eye point", cfg.rwy_use_eye)
+    if changed then cfg.rwy_use_eye = v; settings_dirty = true end
+    changed, v = imgui.SliderFloat("Runway shown within NM", cfg.rwy_range_nm, 3, 40, "%.0f")
+    if changed then cfg.rwy_range_nm = v; settings_dirty = true end
     changed, v = imgui.SliderFloat("FD roll order deg for full deflection", cfg.fd_roll_deg, 10, 60, "%.0f")
     if changed then cfg.fd_roll_deg = v; settings_dirty = true end
 
@@ -2546,6 +3367,7 @@ if rawget(_G, "XPHUD_TEST_HOOKS") then
         prefs_file = prefs_file, write_file_atomic = write_file_atomic,
         assembly_geometry = assembly_geometry, eye_scale = eye_scale,
         smoothstep = smoothstep, HW = HW,
+        RWY = RWY, RWT = RWT, rwy_update = rwy_update,
         set_calibration = function(v) calibration_on = v and true or false end,
     }
 end

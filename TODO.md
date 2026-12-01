@@ -2,7 +2,7 @@
 
 **Reviewed baseline:** v2.2.0  
 **Maintainer:** Control_TWR  
-**Last technical review:** 2026-11-06  
+**Last technical review:** 2026-11-30  
 **Target:** X-Plane 12 + FlyWithLua NG+ + ToLiss A319/A320/A321 (ceo/neo where the relevant datarefs are present)
 
 > This file is a development plan for an unofficial simulator add-on. It is not an Airbus design specification, a type-design document, an FCOM/FCTM/QRH supplement, or a source of operational guidance. “Airbus-like” or “Airbus-inspired” means that the display follows concepts described in public Airbus material; it does **not** mean that this script reproduces a certified Airbus HUD.
@@ -69,6 +69,7 @@ The following describes the code as reviewed, not a claim that every item is alr
 - [ ] Verify startup timing, deploy / stow direction, clipping and readability in the simulator at the user's normal cockpit view.
 - [x] Diagnostics panel and automatic preference persistence.
 - [x] Original MIT licence and upstream README retained in the release archive.
+- [x] Experimental conformal runway (Unreleased): runway rectangle, threshold, centreline, LOC axis with 1 NM ticks, ILS touchdown point and glidepath-direction reference, driven by the tuned ILS in the sim nav database, the airport's `apt.dat` and sim position / true attitude / eye datarefs. See section 6.
 
 ### 1.2 Known gaps and code-level risks to address first
 
@@ -150,7 +151,7 @@ No new flight guidance symbol should be implemented until this milestone is comp
 - [ ] Use a single tested `wrap180()` / `wrap360()` implementation for all bearings and courses.
 - [ ] Reject NaN, ±infinity, impossible magnitudes and sentinel values before calculations. Record the reason in diagnostics.
 - [ ] Do not smooth primary attitude / PFD-like values with arbitrary lag. Apply filtering only to noisy *derived* trends, and document filter time constants.
-- [ ] Confirm `read_inputs()` is not doing any expensive lookup or string binding repeatedly after initialization.
+- [x] Confirm `read_inputs()` is not doing any expensive lookup or string binding repeatedly after initialization. (Reviewed 2026-11-30: handles and type readers are cached; unresolved paths are retried every `RETRY_S` = 2 s; string bindings are created once. Still to measure: frame-time cost, see 10.3.)
 
 ### 2.5 Diagnostics and test recording
 
@@ -375,40 +376,40 @@ This is the largest visual/geometry task. FAST 46 describes a conformal LOC-axis
 ### 6.1 Obtain a trustworthy runway / approach solution
 
 - [ ] Identify the active landing runway from the ToLiss FMGS / active approach data if accessible.
-- [ ] Investigate X-Plane navigation database / nav-aid APIs as fallback; do not infer a runway just from the nearest airport or a course number.
-- [ ] Obtain or calculate runway threshold coordinates, runway axis / true bearing, displaced threshold, runway length and width where available.
+- [x] Investigate X-Plane navigation database / nav-aid APIs as fallback; do not infer a runway just from the nearest airport or a course number. (Done: the runway is only resolved from the ILS tuned on the selected receiver, and chosen by geometry; the nearest-airport lookup is used only to find the ICAO when the ILS name does not parse.)
+- [x] Obtain or calculate runway threshold coordinates, runway axis / true bearing, displaced threshold, runway length and width where available. (From `apt.dat` row 100; unit-tested incl. displaced threshold. Simulator check pending.)
 - [ ] Obtain runway elevation / threshold elevation and a defined runway reference point (threshold, aiming point, touchdown-zone reference) separately.
-- [ ] Obtain localizer station coordinates, antenna offset, front-course, beam direction and back-course flag where available.
-- [ ] Obtain published approach path angle / FPA from the active procedure or a verified ILS glide path; do not hardcode 3.0° as universal.
+- [x] Obtain localizer station coordinates, antenna offset, front-course and beam direction where available. (XPLMGetNavAidInfo; back-course flag is still open, see 6.6.)
+- [x] Obtain published approach path angle / FPA from the active procedure or a verified ILS glide path; do not hardcode 3.0° as universal. (ILS glideslope angle decoded from the nav database; non-ILS procedures still open.)
 - [ ] Establish the active approach type and source: ILS, LOC, FLS, GLS, RNAV/RNP or visual. Each has different guidance geometry and validity.
 - [ ] Validate all coordinates and headings against known airport chart data or X-Plane's airport/nav database. Log the source and version.
-- [ ] If a required geometric parameter is missing, hide the conformal cues and retain the raw deviation scale.
+- [x] If a required geometric parameter is missing, hide the conformal cues and retain the raw deviation scale. (Each symbol hides on its own missing input; the status row names the reason.)
 
 ### 6.2 World-to-eye coordinate transformation
 
-- [ ] Define an Earth/local tangent coordinate convention and explicitly document axis order and sign.
-- [ ] Convert runway / localizer geo-coordinates to X-Plane local/world coordinates using supported SDK transforms where available; avoid naive lat/lon-to-pixel math.
-- [ ] Read ownship position, elevation, pitch, roll, true heading and pilot eye reference position.
+- [x] Define an Earth/local tangent coordinate convention and explicitly document axis order and sign. (WGS-84 ECEF → local east/north/up at the aircraft → body forward/right/up; documented in the script.)
+- [x] Convert runway / localizer geo-coordinates to X-Plane local/world coordinates using supported SDK transforms where available; avoid naive lat/lon-to-pixel math. (Exact geodetic → ECEF → ENU maths instead of `XPLMWorldToLocal`; check agreement with the sim in the simulator.)
+- [x] Read ownship position, elevation, pitch, roll, true heading and pilot eye reference position. (`latitude/longitude/elevation`, `true_psi/theta/phi`, `acf_peX/Y/Z`; the `acf_pe*` axis convention is unverified.)
 - [ ] Apply a camera/eye transform, including cockpit view orientation, view offsets, FOV, aspect ratio and zoom.
-- [ ] Project runway geometry into screen/combiner coordinates using a perspective projection consistent with the active view.
-- [ ] Apply clipping to the HUD combiner bounds and avoid rendering behind / outside the physical pane region.
+- [x] Project runway geometry into screen/combiner coordinates using a perspective projection consistent with the active view. (Pinhole projection at the ladder's angular scale; consistent with the HUD, not yet with the sim camera FOV, see 6.6.)
+- [x] Apply clipping to the HUD combiner bounds and avoid rendering behind / outside the physical pane region. (Runway layer only: near-plane, window-rectangle line and polygon clipping, unit-tested. Other symbols: see 8.5.)
 - [ ] Test with cockpit camera movement, pilot seat movement, zoom, window resize, multi-monitor aspect ratios and VR if supported.
 - [ ] Do not claim optical collimation or parallax correction from a normal 2D screen-space draw callback.
 - [ ] Decide whether this feature requires a native X-Plane SDK plugin or a 3D cockpit object rather than the existing FlyWithLua 2D layer.
 
 ### 6.3 LOC axis conformal symbol
 
-- [ ] Build the projected runway/localizer centreline from verified geometry, not from the selected course marker alone.
-- [ ] Ensure the LOC axis is in perspective and its relationship to the horizon changes correctly with lateral position, range and view angle.
+- [x] Build the projected runway/localizer centreline from verified geometry, not from the selected course marker alone.
+- [x] Ensure the LOC axis is in perspective and its relationship to the horizon changes correctly with lateral position, range and view angle. (Geometry unit-tested for heading, pitch, roll and eye height; simulator verification pending.)
 - [ ] Verify left/right movement with aircraft offset to both sides of the extended centreline.
 - [ ] Verify behaviour when established, when intercepting from both sides, and when behind / beyond the localizer antenna.
 - [ ] Handle localizer offset, runway magnetic variation, course reversal and back-course explicitly.
-- [ ] Define no-signal / wrong-runway / no-geometry behaviour: do not render a false centreline.
+- [x] Define no-signal / wrong-runway / no-geometry behaviour: do not render a false centreline.
 - [ ] Keep raw LOC deviation available as a separate fallback/monitoring element where useful.
 
 ### 6.4 Approach Reference Flight Path and touchdown point
 
-- [ ] Define the runway aiming point and touchdown reference from actual runway geometry / validated procedure data; do not equate an arbitrary screen point with the threshold.
+- [x] Define the touchdown reference from actual geometry. (ILS touchdown point = glideslope antenna abeam point on the LOC axis; the runway aiming point is not defined and not drawn.)
 - [ ] Define the Approach Reference Flight Path (ARFP) symbol independently from the actual FPV and from the flight director command symbol.
 - [ ] Determine the selected / published descent path angle from a validated approach source.
 - [ ] Compute how the ARFP relation to the touchdown point changes for above-path, on-path and below-path conditions.
@@ -423,6 +424,25 @@ This is the largest visual/geometry task. FAST 46 describes a conformal LOC-axis
 - [ ] For visual approaches, require explicit runway selection and a chosen approach path reference. If the user-selected target is used, label it as user-defined.
 - [ ] Distinguish path deviation from raw G/S dots. A G/S angle, beam geometry and DME/range may be needed to determine vertical position relative to the ideal path.
 - [ ] No conformal approach graphics for an unknown runway, ambiguous active approach or unsupported navigation mode.
+
+### 6.6 Conformal runway — follow-ups (added 2026-11-30)
+
+Implemented as an experimental layer in Unreleased: see README "Conformal runway". Open items:
+
+- [ ] **Simulator verification** of the whole layer with the matrix in `TESTING.md` (runway lines up with the real one, touchdown point under the FPV on path, both sides of the axis, displaced threshold, sloped runway, custom scenery).
+- [ ] Verify the assumptions listed in `DATAREF_AUDIT.md` §2.2: navaid `height` unit (metres?), ILS name format, `acf_pe*` axis convention (z aft?), `true_*` attitude vs the ToLiss PFD values, elevation datum vs navaid heights.
+- [ ] Establish which receiver the ToLiss captain ILS uses (NAV1 / NAV2) and whether ToLiss writes `HSI_source_select_pilot`; adjust `auto` accordingly or let ToLiss data choose.
+- [ ] **Cross-check against the sim's own deviation**: compute the angular LOC / G/S deviation from the geometry and log it next to `hsi_hdef_dots_pilot` / `hsi_vdef_dots_pilot`; derive the dots-per-degree scale (feeds 5.3).
+- [ ] Use live terrain (`XPLMProbeTerrainXYZ`, if FlyWithLua exposes it) instead of the elevations stored in the nav data to place the runway vertically; compare with the interpolated gradient.
+- [ ] Scale the projection from the simulator's view (`field_of_view_deg` semantics, window size, or the 3D projection matrices) so the runway needs no manual `ladder_deg` calibration; today it is exactly as accurate as the pitch ladder calibration.
+- [ ] Persist an `apt.dat` airport index (ICAO → file + offset, invalidated by file size) to avoid re-scanning the large global file in every session; measure scan time and frame-time cost of the chunked reader on real installs (also Windows / absolute scenery-pack paths).
+- [ ] Back-course localizers, LDA / offset localizers (> 20° course difference) and runways whose localizer is not beyond the far end.
+- [ ] Non-ILS approaches (GLS, FLS, RNAV, visual): needs the FMS / ToLiss active-approach data (6.1); until then nothing is drawn.
+- [ ] Decide the runway aiming point (and whether to draw it) from apt.dat markings rather than a fixed 1000 ft.
+- [ ] Define the Approach Reference Flight Path properly; the current bracket is only a glidepath *direction* reference and stays experimental.
+- [ ] Declutter by phase (taxi / take-off / rollout: the runway fills the view; M5), and when an ILS is tuned but unused (e.g. cruise).
+- [ ] Heading-wrap / dateline / polar behaviour of the local frame; the axis is a planar line in the airport frame (≈ 8 m lateral difference from a great circle at 10 km).
+- [ ] Clip the older symbology to the combiner polygon as well (8.5).
 
 **Acceptance criteria (M4):**
 
@@ -526,7 +546,7 @@ FAST 46 describes distinct HUD display modes for taxi, take-off, climb/cruise/de
 - [x] Separate symbology anchor from combiner frame geometry: `assembly_geometry()` projects the glass, frame and overhead unit; tests assert the glass encloses the symbology area at every supported distance and size. (A clipping region is still open: FlyWithLua has no scissor primitive.)
 - [x] Add a calibration pattern for centre boresight, horizon level, known pitch/bank and the combiner perimeter (settings checkbox, not saved). Needs checking against a real cockpit view in the simulator.
 - [ ] Store calibration profiles by display resolution / aspect ratio / aircraft and cockpit view where practicable.
-- [ ] Prevent symbols from drawing outside the combiner polygon.
+- [ ] Prevent symbols from drawing outside the combiner polygon. (Done for the runway layer only; the older symbols are not clipped.)
 - [ ] Make edge/bevel strength, tint and text brightness independent and avoid any opaque glass fill.
 - [ ] Confirm alpha blending on supported X-Plane / FlyWithLua combinations and check the rest of the simulator rendering is not affected.
 - [ ] Evaluate an optional native plugin / 3D cockpit implementation for true world-conformal projection and pilot eye-point geometry; keep it as a separate architectural milestone. (Project decision 2026-11-07: stay Lua-only for now.)
@@ -581,7 +601,7 @@ FAST 56 describes the A320 Family L5 HUD standard (certified in February 2015) a
 - [ ] Keep drawing functions pure where practical: pass a snapshot and geometry; do not read datarefs from inside draw helpers.
 - [x] Keep all conversion and wrap functions in one utility section/module: every bearing wrap now uses `wrap180()` / `wrap360()` (unit-tested). Other unit conversions are still open.
 - [x] Add versioned preferences with a migration path when settings names or meanings change (`prefs_version`, `PREF_MIGRATIONS`; v1→v2 retires `mount_standoff_cm`).
-- [ ] Add a compatibility guard for FlyWithLua features / X-Plane versions; fail visibly but safely if required drawing APIs are absent.
+- [x] Add a compatibility guard for FlyWithLua features / X-Plane versions; fail visibly but safely if required drawing APIs are absent. (Drawing API and `XPLMFindDataRef` are checked at load; the HUD disables itself and logs why. An X-Plane version check is not implemented.)
 - [ ] Add an explicit debug mode that never changes flight-system state.
 
 ### 10.3 Performance and robustness
@@ -589,8 +609,8 @@ FAST 56 describes the A320 Family L5 HUD standard (certified in February 2015) a
 - [ ] Cache dataref handles and string bindings, but detect aircraft/provider changes and stale/orphan states.
 - [ ] Measure CPU time / frame-time overhead with diagnostics off and on.
 - [ ] Avoid file I/O, large string parsing and expensive dataref lookup in the draw callback.
-- [ ] Rate-limit logging; no repeated error spam.
-- [ ] Guard every renderer group against missing/invalid values; one bad dataref must not blank the whole HUD.
+- [x] Rate-limit logging; no repeated error spam. (Draw errors ≤ 5, per-group errors ≤ 3 each, dataref type warnings once per path.)
+- [x] Guard every renderer group against missing/invalid values; one bad dataref must not blank the whole HUD. (Every element group, the combiner assembly and the runway state update run in their own `pcall`; tested.)
 - [ ] Verify callback behaviour during pause, replay, time acceleration, plugin reload, aircraft reload and settings close/open.
 - [ ] Restore or isolate OpenGL state as safely as FlyWithLua allows.
 - [x] Ensure preferences are written atomically (temporary file + rename, with the Windows replace case handled) or recover gracefully from a partial file (end marker, per-key validation). Windows rename fallback still needs a real-Windows check.
@@ -716,8 +736,9 @@ A feature is not “done” until it has a reproducible simulator test and a rec
   - HDG/TRK selected-target mapping;
   - phase-state transitions and hysteresis;
   - perspective projection helpers, if M4 proceeds.
-- [ ] Run tests in the same Lua version / subset used by FlyWithLua (avoid depending on newer Lua syntax unless supported). The harness uses Lua 5.4; FlyWithLua embeds LuaJIT (5.1 semantics) in some builds, so confirm there.
-- [x] Add a fake dataref layer so drawing can be tested without a live flight (`tests/lua/fwl_mock.lua`); recorded-snapshot playback is still open.
+- [ ] Run tests in the same Lua version / subset used by FlyWithLua (avoid depending on newer Lua syntax unless supported). The harness uses Lua 5.4; FlyWithLua embeds LuaJIT (5.1 semantics) in some builds, so confirm there. (2026-11-30: the script itself parses under LuaJIT 2.1 and avoids 5.3+ syntax; the harness and a run under LuaJIT are still open.)
+- [x] Add a fake dataref layer so drawing can be tested without a live flight (`tests/lua/fwl_mock.lua`); recorded-snapshot playback is still open. The mock now also fakes the nav database and a throw-away X-Plane directory tree.
+- [x] Runway pipeline tests: glideslope decoding, ILS name parsing, `apt.dat` scanner (chunk sizes 5 B – 1 MB, LF/CRLF, no leakage between airports, scenery-pack priority), nav lookup by frequency (nearest wins), receiver selection, geometry (heading / pitch / roll / eye height / near plane), displaced threshold and gradient, clipping, drawing, failure modes, per-group error isolation, missing drawing API.
 - [ ] Add golden test snapshots for known cases: level 0° drift, 10° right drift, 3° climb, 3° descent, heading wrap, LOC centre/full-scale and G/S centre/full-scale.
 - [ ] Add a release smoke-test script that checks required files, Lua syntax where tooling is available, version strings and ZIP contents.
 - [ ] Record known test gaps honestly in each release.
@@ -730,10 +751,10 @@ A feature is not “done” until it has a reproducible simulator test and a rec
 - [x] Link this `TODO.md` from the README. The README's Development roadmap section already links to it.
 - [ ] Keep `AIRBUS_HUD_NOTES.md` as a research summary, not as an Airbus specification.
 - [ ] Add `DATAREF_AUDIT.md` with actual source/type/unit/validity results per aircraft version.
-- [ ] Add `TESTING.md` with simulator scenario instructions and a template for user-reported test results.
+- [x] Add `TESTING.md` with simulator scenario instructions and a template for user-reported test results. (Initial version: offline commands and the conformal-runway matrix; the rest of section 11 still to be added.)
 - [ ] Add `KNOWN_LIMITATIONS.md` if the limitations section becomes too long for the README.
 - [ ] Add screenshots from the project itself (no Airbus FAST images unless permission allows); label screenshots with simulator and aircraft versions.
-- [ ] Add GitHub issue templates: bug report, dataref audit, visual alignment and feature request.
+- [x] Add GitHub issue templates: bug report, dataref audit, visual alignment and feature request.
 - [ ] Ask contributors to attach diagnostic snapshots, not just say “LOC is off” or “heading is wrong”.
 - [ ] Keep the original `LICENSE` file unchanged. Preserve upstream credits in the Lua header and README.
 - [ ] Do not bundle ToLiss aircraft files, proprietary datarefs, Airbus manuals, Airbus figures or copyrighted reference artwork.
@@ -825,5 +846,9 @@ A release is ready for public GitHub / X-Plane.org publication only when all app
 - [ ] Which ToLiss datarefs expose active runway, approach type, localizer/glide-slope validity, path angle, runway threshold, touchdown-zone and flight phase?
 - [ ] Can the installed ToLiss aircraft expose the captain's selected NAV receiver/source consistently to FlyWithLua?
 - [ ] Which parts of the current screen-space renderer can be made conformal with the public FlyWithLua API, and which require a native SDK / 3D aircraft integration?
+
+- [ ] Does `XPLMGetNavAidInfo` return heights in metres, and the ILS name as `ICAO RWY TYPE`, in X-Plane 12 with the installed nav data (and with Navigraph data)?
+- [ ] What are the `acf_peX/Y/Z` values and axis directions in the ToLiss A320neo acf, and do they match the actual cockpit view?
+- [ ] Which NAV receiver and HSI source does the ToLiss captain ILS use, and are NAV1/NAV2 tuned by the MCDU?
 
 Until these questions have evidence, leave the affected features tagged experimental or not implemented.

@@ -95,6 +95,16 @@ The following is the complete set of entries in the current `INPUTS` table in `x
 | `vy` | — | `sim/flightmodel/position/local_vy` | XP world-coordinate vertical velocity, m/s |
 | `vz` | — | `sim/flightmodel/position/local_vz` | XP world-coordinate north/south velocity component, m/s; sign convention to verify against OpenGL axes |
 | `view_ext` | — | `sim/graphics/view/view_is_external` | XP external-view flag; type/polarity runtime-pending |
+| `lat`, `lon` | — | `sim/flightmodel/position/latitude`, `longitude` | XP-documented: degrees, double. Used by the conformal runway |
+| `elev` | — | `sim/flightmodel/position/elevation` | XP-documented: metres MSL, double. Vertical datum vs. navaid heights **UNKNOWN — TEST REQUIRED** |
+| `tpsi`, `ttheta`, `tphi` | — | `sim/flightmodel/position/true_psi`, `true_theta`, `true_phi` | XP-documented: true heading, pitch (nose up +), roll (right wing down +), relative to the local tangent plane. Used for the runway projection instead of the ToLiss PFD values on purpose (outside-world truth) |
+| `nav1_freq`, `nav2_freq` | — | `sim/cockpit2/radios/actuators/nav1_frequency_hz`, `nav2_...` | XP-documented: int, 10 kHz units (110.30 MHz = 11030), same convention as the nav database. Whether ToLiss drives these for the captain's ILS: **UNKNOWN — TEST REQUIRED** |
+| `hsi_src` | — | `sim/cockpit2/radios/actuators/HSI_source_select_pilot` | XP-documented HSI source (0 NAV1, 1 NAV2, 2 GPS/FMS). Whether ToLiss writes it: **UNKNOWN — TEST REQUIRED** |
+| `eye_x`, `eye_y`, `eye_z` | — | `sim/aircraft/view/acf_peX`, `acf_peY`, `acf_peZ` | Pilot head position relative to the aircraft origin (metres). Axis convention assumed Plane-Maker style (x right, y up, z aft; forward = −z): **UNKNOWN — TEST REQUIRED** with the ToLiss acf |
+
+### 2.2 Navigation-database values (not datarefs)
+
+Read through `XPLMFindNavAid` / `XPLMGetNavAidInfo` (FlyWithLua returns `type, lat, lon, height, frequency, heading, id, name`). Assumptions that still need simulator confirmation: `height` is metres (some documents say feet); the ILS `name` has the form `ICAO RWY TYPE` (`KSEA 16L ILS-cat-I`); the glideslope `heading` encodes `angle × 100000 + bearing`. Runway geometry is read from `apt.dat` (row 100: width, then per end: number, lat, lon, displaced threshold), not from the SDK.
 | `running` | — | `sim/time/total_running_time_sec` | XP running-time seconds; type/runtime check pending |
 
 ## 2.1 Additional string DataRefs used by the FMA
