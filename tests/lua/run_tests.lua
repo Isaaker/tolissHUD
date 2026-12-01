@@ -468,6 +468,34 @@ do
             return math.deg(math.atan(y, x)), math.deg(math.atan(z, x)), x
         end
         local H = 100 + 5296 * math.tan(math.rad(3))
+        do   -- phase declutter
+            local D, f = T.D, T.RWT.rwy_declutter
+            local a0, g0 = D.agl, D.gs_kt
+            D.agl, D.gs_kt = 0.5, 3
+            check(f() == true, "parked / taxiing hides the runway")
+            D.agl, D.gs_kt = 0.5, 120
+            check(f() == false, "take-off roll keeps the runway")
+            D.agl, D.gs_kt = 6000, 250
+            check(f() == true, "high altitude hides a merely tuned ILS")
+            D.agl, D.gs_kt = 300, 140
+            check(f() == false, "approach keeps the runway")
+            D.agl = nil
+            check(f() == false, "unknown height never hides by guesswork")
+            D.agl, D.gs_kt = a0, g0
+        end
+        do   -- geometric LOC / GS deviation (cross-check for the sim's own dots)
+            local d0 = T.RWT.geo_deviation(R.ils, 47.0, -122.0958, H)
+            check(d0 and math.abs(d0.loc_deg) < 0.03, "on the extended axis the geometric LOC deviation is ~0", d0 and d0.loc_deg)
+            check(d0 and d0.gs_deg and math.abs(d0.gs_deg) < 0.1, "on the 3 deg path the geometric GS deviation is ~0", d0 and d0.gs_deg)
+            local la, lo = T.RWT.en_geo(47.0, -122.0958, 0, 200)   -- 200 m north = left of an eastbound course
+            local d1 = T.RWT.geo_deviation(R.ils, la, lo, H)
+            check(d1 and d1.loc_deg < -0.5, "aircraft left of the course gives a negative LOC deviation", d1 and d1.loc_deg)
+            local d2 = T.RWT.geo_deviation(R.ils, 47.0, -122.0958, H + 100)
+            check(d2 and d2.gs_deg and d2.gs_deg > 0.5, "aircraft above the path gives a positive GS deviation", d2 and d2.gs_deg)
+            local lb, lbo = T.RWT.en_geo(47.0, -122.0958, 12000, 0)  -- well past the antenna
+            check(T.RWT.geo_deviation(R.ils, lb, lbo, H) == nil, "no deviation once past the LOC antenna")
+            check(T.RWT.geo_deviation(nil, 47, -122, 0) == nil, "no ILS gives no deviation")
+        end
         local az, el = angles(47.0, -122.0958, H, 90, 0, 0)
         -- A point due east on the same parallel lies 0.5 * dlon * sin(lat) = 0.0255 deg
         -- off the initial great-circle bearing (meridian convergence): physical, not an error.

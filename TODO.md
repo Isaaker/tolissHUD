@@ -432,7 +432,7 @@ Implemented as an experimental layer in Unreleased: see README "Conformal runway
 - [ ] **Simulator verification** of the whole layer with the matrix in `TESTING.md` (runway lines up with the real one, touchdown point under the FPV on path, both sides of the axis, displaced threshold, sloped runway, custom scenery).
 - [ ] Verify the assumptions listed in `DATAREF_AUDIT.md` §2.2: navaid `height` unit (metres?), ILS name format, `acf_pe*` axis convention (z aft?), `true_*` attitude vs the ToLiss PFD values, elevation datum vs navaid heights.
 - [ ] Establish which receiver the ToLiss captain ILS uses (NAV1 / NAV2) and whether ToLiss writes `HSI_source_select_pilot`; adjust `auto` accordingly or let ToLiss data choose.
-- [ ] **Cross-check against the sim's own deviation**: compute the angular LOC / G/S deviation from the geometry and log it next to `hsi_hdef_dots_pilot` / `hsi_vdef_dots_pilot`; derive the dots-per-degree scale (feeds 5.3).
+- [x] **Cross-check against the sim's own deviation**: the geometric angular LOC / G/S deviation is shown in the debug overlay next to `hsi_hdef_dots_pilot` / `hsi_vdef_dots_pilot` (plus a dots/deg ratio for LOC). Still to do in the sim: read the ratio at a few offsets and feed the scale into 5.3.
 - [ ] Use live terrain (`XPLMProbeTerrainXYZ`, if FlyWithLua exposes it) instead of the elevations stored in the nav data to place the runway vertically; compare with the interpolated gradient.
 - [ ] Scale the projection from the simulator's view (`field_of_view_deg` semantics, window size, or the 3D projection matrices) so the runway needs no manual `ladder_deg` calibration; today it is exactly as accurate as the pitch ladder calibration.
 - [ ] Persist an `apt.dat` airport index (ICAO → file + offset, invalidated by file size) to avoid re-scanning the large global file in every session; measure scan time and frame-time cost of the chunked reader on real installs (also Windows / absolute scenery-pack paths).
@@ -440,7 +440,7 @@ Implemented as an experimental layer in Unreleased: see README "Conformal runway
 - [ ] Non-ILS approaches (GLS, FLS, RNAV, visual): needs the FMS / ToLiss active-approach data (6.1); until then nothing is drawn.
 - [ ] Decide the runway aiming point (and whether to draw it) from apt.dat markings rather than a fixed 1000 ft.
 - [ ] Define the Approach Reference Flight Path properly; the current bracket is only a glidepath *direction* reference and stays experimental.
-- [ ] Declutter by phase (taxi / take-off / rollout: the runway fills the view; M5), and when an ILS is tuned but unused (e.g. cruise).
+- [x] Declutter by phase: hidden when parked/taxiing (AGL < 5 m and GS < 30 kt) and above ~15 000 ft AGL. Rollout / take-off roll keep the runway. Finer rules belong to M5.
 - [ ] Heading-wrap / dateline / polar behaviour of the local frame; the axis is a planar line in the airport frame (≈ 8 m lateral difference from a great circle at 10 km).
 - [ ] Clip the older symbology to the combiner polygon as well (8.5).
 

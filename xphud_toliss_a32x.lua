@@ -2410,6 +2410,30 @@ end
 
 -- ---- state update (once per frame, cheap) -------------------------------------
 
+-- Angular LOC / G/S deviation of the aircraft computed from the nav data geometry,
+-- for cross-checking against the simulator's own deviation (DEBUG only; never drawn
+-- as guidance). Positive loc = aircraft right of the course line, positive gs =
+-- aircraft above the glidepath. Returns nil when the geometry is not usable.
+local function geo_deviation(ils, lat, lon, elev)
+    if not (ils and lat and lon) then return nil end
+    local loc, gs = ils.loc, ils.gs
+    local e, n = geo_en(loc.lat, loc.lon, lat, lon)         -- aircraft relative to the LOC antenna
+    local cue, cun = math.sin(loc.hdg * DEG), math.cos(loc.hdg * DEG)
+    local along = e * cue + n * cun                          -- > 0 beyond the antenna
+    local cross = e * cun - n * cue                          -- > 0 right of the course
+    local back = -along
+    if back < 200 then return nil end                        -- abeam / past the antenna: undefined
+    local out = { loc_deg = atan2(cross, back) / DEG, dist = back }
+    if gs and gs.angle and elev then
+        local ge, gn = geo_en(gs.lat, gs.lon, lat, lon)
+        local d = -(ge * cue + gn * cun)                      -- distance before the GS antenna abeam point
+        if d > 200 then
+            out.gs_deg = atan2(elev - gs.h, d) / DEG - gs.angle
+        end
+    end
+    return out
+end
+
 local function rwy_receiver()
     if cfg.rwy_nav_source == "nav1" then return 1 end
     if cfg.rwy_nav_source == "nav2" then return 2 end
@@ -2449,6 +2473,7 @@ function rwy_update()
     local loc = RWY.ils.loc
     local e, n = geo_en(lat, lon, loc.lat, loc.lon)
     RWY.dist_loc = math.sqrt(e * e + n * n)
+    RWY.dev = geo_deviation(RWY.ils, lat, lon, D.elev)
     if RWY.dist_loc > 120 * NM then
         RWY.key = nil
         rwy_reset("ILS OUT OF RANGE")
@@ -2538,6 +2563,17 @@ local function rw_fill(ctx, pts, a)
     end
 end
 
+-- Phase declutter: no runway while taxiing / parked (the runway would fill the view
+-- and is not guidance) and none at high altitude where an ILS merely stays tuned.
+local function rwy_declutter()
+    local agl = D.agl                                          -- metres
+    if agl == nil then return false end
+    local gs = D.gs_kt
+    if agl < 5 and gs ~= nil and gs < 30 then return true end
+    if agl > 4600 then return true end                         -- ~15 000 ft AGL
+    return false
+end
+
 -- Screen position of a world point, or nil when behind the eye / outside the window.
 local function rw_point(ctx, P)
     local x, y, z = ctx.cam(P)
@@ -2553,7 +2589,7 @@ end
 
 function draw_runway(cx, cy, S, k, th)
     local g = RWY.geo
-    if not cfg.show_rwy or not g then return end
+    if not cfg.show_rwy or not g or rwy_declutter() then return end
     local lat, lon, elev = D.lat, D.lon, D.elev
     local psi, theta, phi = D.tpsi, D.ttheta, D.tphi
     if not (lat and lon and elev and psi and theta and phi) then return end
@@ -2643,7 +2679,7 @@ end
 
 -- Compact status row under the LOC scale: runway, distance to its threshold.
 function draw_runway_info(cx, cy, S, k)
-    if not cfg.show_rwy or RWY.status == "NO ILS FREQ" then return end
+    if not cfg.show_rwy or RWY.status == "NO ILS FREQ" or rwy_declutter() then return end
     local g = RWY.geo
     local txt
     if g and g.rwy and D.lat and D.lon then
@@ -2668,7 +2704,7 @@ RWT = {
     apt_step = apt_step, apt_sources = apt_sources, pick_runway = pick_runway,
     build_geo = build_geo, make_camera = make_camera, body_basis = body_basis,
     clip_line = clip_line, clip_poly_rect = clip_poly_rect, clip_poly_near = clip_poly_near,
-    clip_seg_near = clip_seg_near, resolve_ils = resolve_ils,
+    rwy_declutter = rwy_declutter, clip_seg_near = clip_seg_near, resolve_ils = resolve_ils, geo_deviation = geo_deviation,
     set_apt_chunk = function(n) APT_CHUNK = n end,
 }
 end)() -- runway module
@@ -2741,6 +2777,18 @@ local function draw_debug(cx, cy, S, k)
         local r = RWY.geo.rwy
         rows[#rows + 1] = string.format("RWY %s L=%.0f W=%.0f disp=%.0f slope=%.2f%%", r.num,
             r.len, r.width, r.disp, r.slope * 100)
+    end
+    if RWY.dev then
+        local d = RWY.dev
+        rows[#rows + 1] = string.format("RWY geo loc=%+.2f deg  sim dots=%s", d.loc_deg,
+            D.loc_val_x and string.format("%+.2f", D.loc_val_x) or "n/a")
+        if d.gs_deg then
+            rows[#rows + 1] = string.format("RWY geo gs =%+.2f deg  sim dots=%s", d.gs_deg,
+                D.gs_val_x and string.format("%+.2f", D.gs_val_x) or "n/a")
+        end
+        local ratio = (D.loc_val_x and math.abs(d.loc_deg) > 0.3 and math.abs(D.loc_val_x) > 0.05)
+            and (D.loc_val_x / d.loc_deg) or nil
+        if ratio then rows[#rows + 1] = string.format("RWY loc dots/deg %+.2f (sign: + = same side)", ratio) end
     end
     if RWY.apt_src then rows[#rows + 1] = "RWY apt.dat " .. RWY.apt_src:gsub(".*/Custom Scenery/", "CS/") end
     local colh = 34
@@ -3367,7 +3415,7 @@ if rawget(_G, "XPHUD_TEST_HOOKS") then
         prefs_file = prefs_file, write_file_atomic = write_file_atomic,
         assembly_geometry = assembly_geometry, eye_scale = eye_scale,
         smoothstep = smoothstep, HW = HW,
-        RWY = RWY, RWT = RWT, rwy_update = rwy_update,
+        RWY = RWY, RWT = RWT, rwy_update = rwy_update, D = D,
         set_calibration = function(v) calibration_on = v and true or false end,
     }
 end
